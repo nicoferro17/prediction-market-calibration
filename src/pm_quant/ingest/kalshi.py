@@ -31,6 +31,7 @@ import httpx
 
 from pm_quant.ingest.historical_schema import ResolvedMarket, parse_kalshi_resolved_market
 from pm_quant.ingest.http import (
+    DEFAULT_BACKOFF_BASE_SECONDS,
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_RETRIES,
     DEFAULT_TIMEOUT,
@@ -381,6 +382,8 @@ class KalshiClient:
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         max_retries: int = DEFAULT_MAX_RETRIES,
         timeout: httpx.Timeout | float = DEFAULT_TIMEOUT,
+        backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+        min_interval_seconds: float = 0.0,
         transport: httpx.AsyncBaseTransport | None = None,
         now_fn: NowFn | None = None,
     ) -> None:
@@ -402,6 +405,8 @@ class KalshiClient:
                 max_concurrency=max_concurrency,
                 max_retries=max_retries,
                 timeout=timeout,
+                backoff_base=backoff_base,
+                min_interval_seconds=min_interval_seconds,
                 transport=transport,
                 now_fn=self._now_fn,
             )

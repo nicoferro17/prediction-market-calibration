@@ -1135,3 +1135,103 @@ async def test_backfill_polymarket_argument_validation() -> None:
         await backfill_polymarket(perimeter, trade_batch_size=21)
     with pytest.raises(ValueError, match="oversample_factor"):
         await backfill_polymarket(perimeter, oversample_factor=0.5)
+
+
+@pytest.mark.asyncio
+async def test_gamma_discovery_uses_default_limit_100_and_paginates() -> None:
+    """Discovery passes limit=100 so Gamma's 100-item server cap paginates across offsets."""
+    perimeter = BackfillPerimeter(
+        start_date_utc=datetime(2026, 6, 1, tzinfo=UTC),
+        end_date_utc=datetime(2026, 6, 30, 23, 59, 59, tzinfo=UTC),
+        max_markets_per_venue=2,
+        min_vol_usd=Decimal("100"),
+    )
+    snaps: dict[str, int] = {}
+    for idx in range(199):
+        cid = f"0xmkt_{idx:03d}"
+        snap_ts = sample_variable_tau_snapshot_ts(
+            _make_resolved(cid, category="Economics", end_date="2026-06-20T12:00:00Z"),
+            perimeter,
+        )
+        assert snap_ts is not None
+        snaps[cid] = int(snap_ts.timestamp())
+
+    page_0 = [
+        _make_gamma_closed_payload(
+            f"0xmkt_{idx:03d}",
+            category="Economics",
+            end_date="2026-06-20T12:00:00Z",
+        )
+        for idx in range(100)
+    ]
+    # Page 1 repeats 0xmkt_099 (testing dedup) plus 99 new markets -> 100 items total.
+    page_1 = [
+        _make_gamma_closed_payload(
+            f"0xmkt_{idx:03d}",
+            category="Economics",
+            end_date="2026-06-20T12:00:00Z",
+        )
+        for idx in range(99, 199)
+    ]
+
+    gamma_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.host == "gamma-api.polymarket.com" and request.url.path == "/markets":
+            gamma_calls.append(params)
+            assert params["limit"] == "100"
+            offset = int(params["offset"])
+            if offset == 0:
+                return httpx.Response(200, json=page_0)
+            if offset == 100:
+                return httpx.Response(200, json=page_1)
+            raise AssertionError(f"Unexpected pagination offset={offset}")
+
+        if (
+            request.url.host == "data-api.polymarket.com"
+            and request.url.path == "/v2/prices-history"
+        ):
+            cid = params["token_id"].removeprefix("tok_yes_")
+            return httpx.Response(
+                200,
+                json={"data": [{"timestamp": snaps[cid] - 60, "price": "0.52"}]},
+            )
+
+        if request.url.host == "data-api.polymarket.com" and request.url.path == "/v2/trades":
+            conds = params["condition"].split(",")
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "condition_id": cid,
+                            "token_id": f"tok_yes_{cid}",
+                            "price": "0.52",
+                            "size": "500",
+                            "usdc_size": "260",
+                            "timestamp": snaps[cid] - 30,
+                            "side": "BUY",
+                        }
+                        for cid in conds
+                    ],
+                    "pagination": {"has_more": False, "next_cursor": None},
+                },
+            )
+
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    async with PolymarketClient(transport=transport, max_retries=0) as client:
+        records = await backfill_polymarket(
+            perimeter,
+            client=client,
+            max_gamma_pages=2,
+            oversample_factor=1.0,
+        )
+
+    assert len(gamma_calls) == 2
+    assert [call["offset"] for call in gamma_calls] == ["0", "100"]
+    assert all(call["limit"] == "100" for call in gamma_calls)
+    assert len(records) == 2
+    assert len({r.market_id for r in records}) == 2

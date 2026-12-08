@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -75,7 +76,8 @@ class AsyncRateLimitedClient:
     - Retries HTTP ``429`` and ``5xx`` (honoring ``Retry-After`` on ``429`` and ``503`` when
       present), plus ``httpx.TransportError``, with exponential backoff and equal jitter.
     - Fails fast without retrying on non-429 ``4xx`` responses (e.g. ``400``, ``404``, ``410``).
-    - Bounds concurrent in-flight requests using an ``asyncio.Semaphore`` (released while sleeping).
+    - Bounds concurrent in-flight requests using an ``asyncio.Semaphore`` (released while sleeping)
+      and optionally enforces minimum inter-request spacing via ``min_interval_seconds``.
     """
 
     def __init__(
@@ -88,12 +90,14 @@ class AsyncRateLimitedClient:
         backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
         backoff_max: float = DEFAULT_BACKOFF_MAX_SECONDS,
         max_retry_after: float | None = DEFAULT_MAX_RETRY_AFTER_SECONDS,
+        min_interval_seconds: float = 0.0,
         headers: Mapping[str, str] | None = None,
         follow_redirects: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: SleepFn = asyncio.sleep,
         rng: random.Random | None = None,
         now_fn: NowFn | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency}")
@@ -107,6 +111,14 @@ class AsyncRateLimitedClient:
             )
         if max_retry_after is not None and max_retry_after < 0:
             raise ValueError(f"max_retry_after must be >= 0 or None, got {max_retry_after}")
+        if (
+            isinstance(min_interval_seconds, bool)
+            or not math.isfinite(min_interval_seconds)
+            or min_interval_seconds < 0.0
+        ):
+            raise ValueError(
+                f"min_interval_seconds must be a finite float >= 0.0, got {min_interval_seconds!r}"
+            )
 
         merged_headers: dict[str, str] = {
             "User-Agent": DEFAULT_USER_AGENT,
@@ -123,9 +135,15 @@ class AsyncRateLimitedClient:
         self._backoff_base = backoff_base
         self._backoff_max = backoff_max
         self._max_retry_after = max_retry_after
+        self._min_interval_seconds = float(min_interval_seconds)
         self._sleep = sleep
         self._rng = rng if rng is not None else random.Random()
         self._now_fn: NowFn = now_fn if now_fn is not None else (lambda: datetime.now(UTC))
+        self._monotonic: Callable[[], float] = (
+            monotonic_fn if monotonic_fn is not None else time.monotonic
+        )
+        self._rate_lock = asyncio.Lock()
+        self._next_request_at = 0.0
         self._client = httpx.AsyncClient(
             base_url=base_url,
             timeout=resolved_timeout,
@@ -179,6 +197,20 @@ class AsyncRateLimitedClient:
                 return retry_after
         return self._compute_backoff_delay(attempt)
 
+    async def _acquire_rate_slot(self) -> None:
+        """Space consecutive request dispatches by at least ``min_interval_seconds``."""
+        if self._min_interval_seconds <= 0.0:
+            return
+        while True:
+            wait_s = 0.0
+            async with self._rate_lock:
+                now = self._monotonic()
+                if now >= self._next_request_at:
+                    self._next_request_at = now + self._min_interval_seconds
+                    return
+                wait_s = self._next_request_at - now
+            await self._sleep(wait_s)
+
     async def request(
         self,
         method: str,
@@ -190,6 +222,7 @@ class AsyncRateLimitedClient:
     ) -> httpx.Response:
         """Send an HTTP request with concurrency limiting and automatic retry/backoff."""
         for attempt in range(self._max_retries + 1):
+            await self._acquire_rate_slot()
             try:
                 async with self._semaphore:
                     response = await self._client.request(

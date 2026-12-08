@@ -34,6 +34,15 @@ An automated GitHub Actions pipeline ([`daily_pipeline.yml`](.github/workflows/d
 - **Universe selection policy (`ingest/universe.py`)**: deterministic per-venue selection with separate budgets for `target_series` (weather, macro/economics, and weekly recurring series within a **45-day** resolution horizon) and `volume_core` (highest-24h-volume active markets), explicitly excluding Kalshi MVE/combo tickers (`KXMVE*`/`KXMULTI*`) and 5m/15m crypto markets.
 - **Versioned Parquet schema (`ingest/storage.py`)**: Zstd-compressed daily files (`l2_snapshots/YYYY-MM-DD.parquet`) written with explicit `L2_SNAPSHOT_SCHEMA_V1` (`schema_version = 'v1'`), exact `Decimal` prices/sizes capped at top-20 depth per side (`bid_prices` desc, `ask_prices` asc), explicit `volume_24h_unit` (`usd` on Polymarket, `contracts` on Kalshi), and DuckDB `read_parquet(..., union_by_name=true)` verification (`scripts/verify_l2_snapshot.py`).
 
+## Historical Point-in-Time Backfill
+
+A finite-perimeter, resumable historical backfill pipeline (`scripts/run_backfill.py`) constructs leakage-free calibration datasets published as versioned Zstd Parquets (`historical/polymarket_v1.parquet` and `historical/kalshi_v1.parquet`) on Hugging Face Datasets under `HISTORICAL_CALIBRATION_SCHEMA_V1`.
+
+- **Stratified finite perimeter (`ingest/historical_schema.py`)**: deterministic SHA-256 candidate selection (`BackfillPerimeter`) balanced across category × month windows while excluding Kalshi MVE/combo tickers (`KXMVE*`/`KXMULTI*`) and 5m/15m short-term crypto markets.
+- **Point-in-time venue ingestion (`ingest/backfill_polymarket.py`, `ingest/backfill_kalshi.py`)**: Polymarket uses chronological Gamma pagination (`limit=100`, never lifetime-volume ordering), Data API v2 prices with CLOB `/prices-history` fallback, and `/v2/trades` (`condition=` batches, `taker_only=true`, cursor pagination); Kalshi routes seamlessly across `/historical/cutoff` (`> cutoff` live `/markets` vs `< cutoff` `/historical/markets` + candlesticks) with `0.16s` monotonic request pacing.
+- **Four pure anti-leakage guards (`ingest/backfill_guards.py`)**: enforces point-in-time activity `vol_usd_le_t >= $1,000` (Polymarket) or `vol_contracts_le_t >= 1,000` (Kalshi) strictly `<= t_i` (zero Gamma final-volume usage), midpoint bounds `p_mkt` in `[0.01, 0.99]`, anti-oracle delay (`tau` measured against `endDate`/`close_time` with a 2h pre-resolution buffer, never delayed `settlement_ts`), and strict deduplication to 1 snapshot row per `(venue, market_id)` across variable `tau` buckets including `tau < 1d`.
+- **Verification & sync (`scripts/verify_historical_backfill.py`, `ingest/hf_sync.py`)**: runs JSONL-checkpointed execution gated by 8 DuckDB SQL invariants (`read_parquet(..., union_by_name=true)`) prior to idempotent Hugging Face upload.
+
 ## Quickstart
 
 Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/).

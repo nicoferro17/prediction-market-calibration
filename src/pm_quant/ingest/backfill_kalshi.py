@@ -35,6 +35,7 @@ with strict anti-leakage guarantees and ``/historical/cutoff`` archive routing:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import math
 import re
@@ -78,9 +79,18 @@ from pm_quant.ingest.universe import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_KALSHI_FINANCE_SERIES: Final[tuple[str, ...]] = ("KXINX", "KXNASDAQ100", "KXWTI")
+DEFAULT_KALSHI_SPORTS_SERIES: Final[tuple[str, ...]] = (
+    "KXNFLGAME",
+    "KXNBAGAME",
+    "KXNHLGAME",
+    "KXMLBGAME",
+)
+
 DEFAULT_KALSHI_MAX_LIVE_PAGES: Final[int] = 20
 DEFAULT_KALSHI_MAX_ARCHIVED_PAGES: Final[int] = 20
 DEFAULT_KALSHI_BACKFILL_INTERVAL: Final[int] = 60
+DEFAULT_KALSHI_MIN_INTERVAL_SECONDS: Final[float] = 0.16
 KALSHI_BACKFILL_ALLOWED_INTERVALS: Final[frozenset[int]] = frozenset({60, 1440})
 KALSHI_BATCH_CANDLESTICKS_MAX_PERIODS: Final[int] = 10_000
 KALSHI_HISTORICAL_CANDLESTICKS_MAX_PERIODS: Final[int] = 5_000
@@ -494,19 +504,33 @@ def is_eligible_resolved_kalshi(market: ResolvedMarket) -> bool:
 
 
 def _resolve_default_kalshi_target_series() -> tuple[str, ...]:
-    """Expand default Weather and Economics/Macro prefixes into exact Kalshi series tickers."""
-    expanded: list[str] = []
-    seen: set[str] = set()
-    for prefix in (*DEFAULT_WEATHER_SERIES_PREFIXES, *DEFAULT_MACRO_SERIES_PREFIXES):
+    """Expand and interleave Macro, Weather, Finance, and Sports Kalshi series tickers."""
+    macro_series = [s.strip().upper() for s in DEFAULT_MACRO_SERIES_PREFIXES if s.strip()]
+
+    weather_series: list[str] = []
+    for prefix in DEFAULT_WEATHER_SERIES_PREFIXES:
         upper = prefix.strip().upper()
         if not upper:
             continue
-        series_list = DEFAULT_KALSHI_WEATHER_SERIES_BY_PREFIX.get(upper, (upper,))
-        for series in series_list:
+        for series in DEFAULT_KALSHI_WEATHER_SERIES_BY_PREFIX.get(upper, (upper,)):
             clean = series.strip().upper()
-            if clean and clean not in seen:
-                seen.add(clean)
-                expanded.append(clean)
+            if clean:
+                weather_series.append(clean)
+
+    groups = (
+        macro_series,
+        weather_series,
+        list(DEFAULT_KALSHI_FINANCE_SERIES),
+        list(DEFAULT_KALSHI_SPORTS_SERIES),
+    )
+
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for row in itertools.zip_longest(*groups):
+        for series in row:
+            if series is not None and series not in seen:
+                seen.add(series)
+                expanded.append(series)
     return tuple(expanded)
 
 
@@ -667,7 +691,7 @@ async def _discover_kalshi_resolved_markets(
     target_series: tuple[str, ...],
     semaphore: asyncio.Semaphore,
 ) -> tuple[list[ResolvedMarket], dict[str, _MarketSource]]:
-    """Run dual live + archived Kalshi discovery with ``mve_filter='exclude'``."""
+    """Run dual live + archived Kalshi discovery respecting ``/historical/markets`` rules."""
     min_close_ts = int(perimeter.start_date_utc.timestamp())
     max_close_ts = int(perimeter.end_date_utc.timestamp())
 
@@ -675,11 +699,21 @@ async def _discover_kalshi_resolved_markets(
     series_to_scan: tuple[str, ...] = ()
     if max_live_pages > 0:
         if target_series and max_live_pages > 1:
-            live_core_pages = max(1, max_live_pages // 2)
+            live_core_pages = 1
             remaining_budget = max_live_pages - live_core_pages
             series_to_scan = target_series[:remaining_budget]
         else:
             live_core_pages = max_live_pages
+
+    archived_core_pages = 0
+    archived_series_to_scan: tuple[str, ...] = ()
+    if max_archived_pages > 0:
+        if target_series and max_archived_pages > 1:
+            archived_core_pages = min(2, max_archived_pages // 2)
+            remaining_arch_budget = max_archived_pages - archived_core_pages
+            archived_series_to_scan = target_series[:remaining_arch_budget]
+        else:
+            archived_core_pages = max_archived_pages
 
     async def _fetch_live_core() -> list[ResolvedMarket]:
         if live_core_pages <= 0:
@@ -715,24 +749,51 @@ async def _discover_kalshi_resolved_markets(
                 return []
 
     async def _fetch_archived() -> list[ResolvedMarket]:
-        if max_archived_pages <= 0:
+        if archived_core_pages <= 0:
             return []
         async with semaphore:
             return await client.get_resolved_markets(
                 archived=True,
                 limit=KALSHI_MAX_PAGE_LIMIT,
-                max_pages=max_archived_pages,
+                max_pages=archived_core_pages,
                 mve_filter="exclude",
             )
+
+    async def _fetch_archived_series(series_ticker: str) -> list[ResolvedMarket]:
+        async with semaphore:
+            try:
+                # /historical/markets filters (series_ticker, mve_filter) are mutually
+                # exclusive; omit mve_filter here and enforce is_eligible_resolved_kalshi.
+                return await client.get_resolved_markets(
+                    archived=True,
+                    limit=KALSHI_MAX_PAGE_LIMIT,
+                    max_pages=1,
+                    series_ticker=series_ticker,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Kalshi targeted archived discovery failed for series_ticker=%s: %s",
+                    series_ticker,
+                    exc,
+                )
+                return []
 
     live_core_task = _fetch_live_core()
     archived_task = _fetch_archived()
     series_tasks = [_fetch_live_series(series) for series in series_to_scan]
+    archived_series_tasks = [_fetch_archived_series(series) for series in archived_series_to_scan]
 
-    all_results = await asyncio.gather(live_core_task, archived_task, *series_tasks)
+    all_results = await asyncio.gather(
+        live_core_task,
+        archived_task,
+        *series_tasks,
+        *archived_series_tasks,
+    )
     live_core_markets = all_results[0]
     archived_markets = all_results[1]
-    series_market_lists = all_results[2:]
+    n_live_series = len(series_tasks)
+    series_market_lists = all_results[2 : 2 + n_live_series]
+    archived_series_lists = all_results[2 + n_live_series :]
 
     deduped: list[ResolvedMarket] = []
     source_by_ticker: dict[str, _MarketSource] = {}
@@ -755,6 +816,13 @@ async def _discover_kalshi_resolved_markets(
         if ticker not in source_by_ticker:
             source_by_ticker[ticker] = "archived"
             deduped.append(market)
+
+    for arch_series_list in archived_series_lists:
+        for market in arch_series_list:
+            ticker = market.metadata.market_id
+            if ticker not in source_by_ticker:
+                source_by_ticker[ticker] = "archived"
+                deduped.append(market)
 
     return deduped, source_by_ticker
 
@@ -882,6 +950,7 @@ async def backfill_kalshi(
     max_concurrency: int = DEFAULT_BACKFILL_MAX_CONCURRENCY,
     oversample_factor: float = DEFAULT_OVERSAMPLE_FACTOR,
     target_series: Sequence[str] | None = None,
+    min_interval_seconds: float = DEFAULT_KALSHI_MIN_INTERVAL_SECONDS,
 ) -> list[HistoricalSnapshotRecord]:
     """Run point-in-time historical backfill for settled Kalshi binary markets.
 
@@ -913,6 +982,14 @@ async def backfill_kalshi(
         raise ValueError(
             f"oversample_factor must be a finite float >= 1.0, got {oversample_factor!r}"
         )
+    if (
+        isinstance(min_interval_seconds, bool)
+        or not math.isfinite(min_interval_seconds)
+        or min_interval_seconds < 0.0
+    ):
+        raise ValueError(
+            f"min_interval_seconds must be a finite float >= 0.0, got {min_interval_seconds!r}"
+        )
 
     resolved_ckpt_path = Path(checkpoint_path) if checkpoint_path is not None else None
     perimeter_hash = compute_perimeter_hash(perimeter)
@@ -938,7 +1015,15 @@ async def backfill_kalshi(
     )
 
     owns_client = client is None
-    active_client = KalshiClient(max_concurrency=max_concurrency) if client is None else client
+    active_client = (
+        KalshiClient(
+            max_concurrency=max_concurrency,
+            min_interval_seconds=min_interval_seconds,
+            backoff_base=1.0,
+        )
+        if client is None
+        else client
+    )
     semaphore = asyncio.Semaphore(max_concurrency)
 
     try:
@@ -964,7 +1049,10 @@ async def backfill_kalshi(
             discovered,
             perimeter,
             max_markets=candidate_budget,
-            eligibility_fn=is_eligible_resolved_kalshi,
+            eligibility_fn=lambda market: (
+                is_eligible_resolved_kalshi(market)
+                and sample_variable_tau_snapshot_ts(market, perimeter) is not None
+            ),
         )
         pending = [
             market

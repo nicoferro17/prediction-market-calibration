@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +15,8 @@ from pm_quant.ingest import (
     BackfillPerimeter,
     KalshiCandle,
     KalshiClient,
+    MarketMetadata,
+    ResolvedMarket,
     backfill_kalshi,
     extract_kalshi_point_in_time,
     is_eligible_resolved_kalshi,
@@ -26,8 +29,14 @@ from pm_quant.ingest import (
 )
 from pm_quant.ingest.backfill_kalshi import (
     _choose_historical_interval_and_start,
+    _compute_candle_window,
+    _is_pre_cutoff_market,
     _KalshiCandidate,
+    _parse_candle_timestamp_utc,
+    _parse_cents_or_dollar_price,
     _plan_live_candlestick_batches,
+    _resolve_default_kalshi_target_series,
+    _to_decimal,
 )
 
 
@@ -795,6 +804,8 @@ async def test_backfill_kalshi_parameter_validation() -> None:
         await backfill_kalshi(perimeter, max_concurrency=0)
     with pytest.raises(ValueError, match="oversample_factor"):
         await backfill_kalshi(perimeter, oversample_factor=0.5)
+    with pytest.raises(ValueError, match="min_interval_seconds"):
+        await backfill_kalshi(perimeter, min_interval_seconds=-0.1)
 
     # Naive timestamp validation on pure helper
     with pytest.raises(ValueError, match="timezone-aware"):
@@ -807,3 +818,427 @@ async def test_backfill_kalshi_parameter_validation() -> None:
             price_close=None,
             volume_contracts=Decimal("-1"),
         )
+
+
+def test_kalshi_candlestick_and_eligibility_defensive_edge_cases() -> None:
+    """Covers defensive parsing, timestamp formats, effective_price, and eligibility filters."""
+    assert _to_decimal(True) is None
+    assert _to_decimal("   ") is None
+    assert _to_decimal("bad-dec") is None
+    assert _to_decimal(math.nan) is None
+    assert _to_decimal(float("inf")) is None
+    assert _to_decimal(12) == Decimal("12")
+    assert _to_decimal(object()) is None
+
+    aware_dt = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    assert _parse_candle_timestamp_utc(aware_dt) == aware_dt
+    assert _parse_candle_timestamp_utc(datetime(2026, 6, 15, 12, 0, 0)) is None
+    assert _parse_candle_timestamp_utc(math.nan) is None
+    assert _parse_candle_timestamp_utc(1_781_524_800_000) is not None
+    assert _parse_candle_timestamp_utc("   ") is None
+    assert _parse_candle_timestamp_utc("1781524800") is not None
+    assert _parse_candle_timestamp_utc("2026-06-15T12:00:00Z") == aware_dt
+    assert _parse_candle_timestamp_utc("2026-06-15T12:00:00") == aware_dt
+    assert _parse_candle_timestamp_utc("not-a-timestamp") is None
+    assert _parse_candle_timestamp_utc(object()) is None
+
+    assert _parse_cents_or_dollar_price(None) is None
+    assert _parse_cents_or_dollar_price(True) is None
+    assert _parse_cents_or_dollar_price(-1) is None
+    assert _parse_cents_or_dollar_price(101) is None
+    assert _parse_cents_or_dollar_price("") is None
+    assert _parse_cents_or_dollar_price("45") == Decimal("0.45")
+    assert _parse_cents_or_dollar_price("0.45") == Decimal("0.45")
+    assert _parse_cents_or_dollar_price("45.0") == Decimal("0.45")
+    assert _parse_cents_or_dollar_price(0.42) == Decimal("0.42")
+    assert _parse_cents_or_dollar_price(42.0) == Decimal("0.42")
+    assert _parse_cents_or_dollar_price(150.0) is None
+
+    # Flat dollar/cents candle layout and missing volume -> 0.
+    flat_candle = parse_kalshi_candlestick(
+        {
+            "end_period_ts": "2026-06-15T12:00:00Z",
+            "yes_bid_close_dollars": "0.4000",
+            "yes_ask_close": 44,
+            "price_close_dollars": "0.4200",
+        }
+    )
+    assert flat_candle is not None
+    assert flat_candle.mid_price == Decimal("0.4200")
+    assert flat_candle.volume_contracts == Decimal("0")
+
+    flat_cents_price = parse_kalshi_candlestick(
+        {
+            "end_period_ts": 1_781_524_800,
+            "yes_bid_close_dollars": "1.5000",
+            "yes_ask_close": "44",
+            "price_close": 42,
+            "volume": 10,
+        }
+    )
+    assert flat_cents_price is not None
+    assert flat_cents_price.yes_bid_close is None
+    assert flat_cents_price.yes_ask_close == Decimal("0.44")
+    assert flat_cents_price.price_close == Decimal("0.42")
+
+    with pytest.raises(ValueError, match="yes_bid_close"):
+        KalshiCandle(
+            end_period_ts=aware_dt,
+            yes_bid_close=Decimal("1.05"),
+            yes_ask_close=None,
+            price_close=None,
+            volume_contracts=Decimal("1"),
+        )
+
+    bid_only = KalshiCandle(
+        end_period_ts=aware_dt,
+        yes_bid_close=Decimal("0.30"),
+        yes_ask_close=None,
+        price_close=None,
+        volume_contracts=Decimal("5"),
+    )
+    ask_only = KalshiCandle(
+        end_period_ts=aware_dt,
+        yes_bid_close=None,
+        yes_ask_close=Decimal("0.70"),
+        price_close=None,
+        volume_contracts=Decimal("5"),
+    )
+    no_price = KalshiCandle(
+        end_period_ts=aware_dt,
+        yes_bid_close=None,
+        yes_ask_close=None,
+        price_close=None,
+        volume_contracts=Decimal("5"),
+    )
+    assert bid_only.effective_price == Decimal("0.30")
+    assert ask_only.effective_price == Decimal("0.70")
+    assert no_price.effective_price is None
+
+    # Unparseable candle + no-price candle yields None.
+    assert extract_kalshi_point_in_time([{"bad": 1}, no_price], aware_dt) is None
+
+    # Eligibility filter rejections.
+    def _meta(
+        *,
+        venue: str = "kalshi",
+        outcomes: tuple[str, ...] = ("Yes", "No"),
+        is_yes_no: bool = True,
+        title: str = "Will CPI exceed 3%?",
+        extra: dict[str, Any] | None = None,
+    ) -> ResolvedMarket:
+        return ResolvedMarket(
+            metadata=MarketMetadata(
+                venue="kalshi" if venue == "kalshi" else "polymarket",
+                market_id="KXCPI-TEST",
+                event_id="EVT-TEST",
+                title=title,
+                category="Economics",
+                outcomes=outcomes,
+                is_yes_no=is_yes_no,
+                end_time_utc=aware_dt,
+                status="settled",
+                extra=extra or {},
+            ),
+            outcome_y=1,
+        )
+
+    assert is_eligible_resolved_kalshi(_meta(venue="polymarket")) is False
+    assert is_eligible_resolved_kalshi(_meta(outcomes=("A", "B"), is_yes_no=False)) is False
+    assert is_eligible_resolved_kalshi(_meta(outcomes=("Yes", "  "))) is False
+    assert is_eligible_resolved_kalshi(_meta(extra={"market_type": "scalar"})) is False
+    assert is_eligible_resolved_kalshi(_meta(extra={"mve_collection_ticker": 123})) is False
+    assert is_eligible_resolved_kalshi(_meta(extra={"mve_selected_legs": ["LEG1"]})) is False
+    assert is_eligible_resolved_kalshi(_meta(title="Multi-leg combo contract")) is False
+
+    # Routing & batch planning edge cases.
+    no_settle = _meta()
+    assert _is_pre_cutoff_market(no_settle, "archived", aware_dt) is True
+    _, fallback_end = _compute_candle_window(no_settle, aware_dt)
+    assert fallback_end == int(aware_dt.timestamp())
+    assert _plan_live_candlestick_batches([], 60) == []
+
+    # Candidate spanning > 10,000 hours steps up to 1440m; batch size cap=100 flushes cleanly.
+    long_cand = _KalshiCandidate(
+        market=no_settle,
+        snapshot_ts_utc=aware_dt,
+        start_ts=int((aware_dt - timedelta(days=500)).timestamp()),
+        end_ts=int(aware_dt.timestamp()),
+        pre_cutoff=False,
+    )
+    short_cands = [
+        _KalshiCandidate(
+            market=ResolvedMarket(
+                metadata=MarketMetadata(
+                    venue="kalshi",
+                    market_id=f"KXCPI-B-{i:03d}",
+                    event_id="EVT",
+                    title="Market",
+                    category="Economics",
+                    outcomes=("Yes", "No"),
+                    is_yes_no=True,
+                    end_time_utc=aware_dt,
+                    status="settled",
+                ),
+                outcome_y=1,
+            ),
+            snapshot_ts_utc=aware_dt,
+            start_ts=int((aware_dt - timedelta(days=2)).timestamp()),
+            end_ts=int(aware_dt.timestamp()),
+            pre_cutoff=False,
+        )
+        for i in range(101)
+    ]
+    planned = _plan_live_candlestick_batches([long_cand, *short_cands], 60)
+    assert any(batch.period_interval == 1440 for batch in planned)
+    assert any(len(batch.candidates) == 100 for batch in planned)
+
+
+def test_kalshi_default_target_series_interleaves_domains() -> None:
+    """Interleaves Economics/Macro, Weather, Finance, and Sports series."""
+    series = _resolve_default_kalshi_target_series()
+    assert len(series) == len(set(series))
+    # First 4 items cover Macro, Weather, Finance, and Sports respectively.
+    assert series[0] == "KXCPI"
+    assert series[1].startswith("KXHIGH")
+    assert series[2] == "KXINX"
+    assert series[3] == "KXNFLGAME"
+    assert {"KXFED", "KXHIGHNY", "KXNASDAQ100", "KXNBAGAME"}.issubset(set(series))
+
+
+@pytest.mark.asyncio
+async def test_kalshi_hardening_short_lived_filtering_archived_series_and_skip_paths(
+    tmp_path: Path,
+) -> None:
+    """Tests <2h filtering, archived series discovery, error retries, and price/candle skips."""
+    perimeter = BackfillPerimeter(
+        start_date_utc=datetime(2026, 6, 1, tzinfo=UTC),
+        end_date_utc=datetime(2026, 6, 30, 23, 59, 59, tzinfo=UTC),
+        max_markets_per_venue=2,
+        min_vol_usd=Decimal("100"),
+        seed=19,
+    )
+    ckpt = tmp_path / "hardened_kalshi.jsonl"
+
+    # 1) 1h market (< 2h buffer) must NOT consume stratification budget!
+    short_1h_raw = _make_kalshi_settled_payload(
+        "KXSHORT1H-26JUN15",
+        open_time="2026-06-15T11:00:00Z",
+        close_time="2026-06-15T12:00:00Z",
+        settlement_ts="2026-06-15T12:05:00Z",
+    )
+    # 2) Valid live post-cutoff market (KXCPI)
+    live_ok_raw = _make_kalshi_settled_payload(
+        "KXCPI-26JUN20-OK",
+        category="Economics",
+        close_time="2026-06-20T12:00:00Z",
+        settlement_ts="2026-06-20T13:00:00Z",
+    )
+    # 3) Archived market via targeted series (no mve_filter on /historical/markets?series_ticker=)
+    arch_ok_raw = _make_kalshi_settled_payload(
+        "KXHIGHNY-26JUN05-ARCH",
+        series_ticker="KXHIGHNY",
+        category="Weather",
+        close_time="2026-06-05T12:00:00Z",
+        settlement_ts="2026-06-05T13:00:00Z",
+    )
+    # 4) Archived market returning 404 candlesticks -> no_candlestick_history skip
+    arch_404_raw = _make_kalshi_settled_payload(
+        "KXFED-26JUN04-404",
+        category="Economics",
+        close_time="2026-06-04T12:00:00Z",
+        settlement_ts="2026-06-04T13:00:00Z",
+    )
+    # 5) Live market with extreme price 0.005 -> price_out_of_bounds skip
+    live_extreme_raw = _make_kalshi_settled_payload(
+        "KXINX-26JUN21-EXTREME",
+        category="Finance",
+        close_time="2026-06-21T12:00:00Z",
+        settlement_ts="2026-06-21T13:00:00Z",
+    )
+
+    snaps: dict[str, int] = {}
+    for raw in (live_ok_raw, arch_ok_raw, live_extreme_raw):
+        res = parse_kalshi_resolved_market(raw)
+        assert res is not None
+        ts = sample_variable_tau_snapshot_ts(res, perimeter)
+        assert ts is not None
+        snaps[res.metadata.market_id] = int(ts.timestamp())
+
+    live_batch_calls = 0
+    arch_series_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_batch_calls
+        path = request.url.path
+        params = dict(request.url.params)
+
+        if path.endswith("/historical/cutoff"):
+            return httpx.Response(200, json={"market_settled_ts": "2026-06-10T00:00:00Z"})
+
+        if path.endswith("/historical/markets"):
+            series = params.get("series_ticker")
+            if series:
+                arch_series_params.append(params)
+                assert "mve_filter" not in params
+                if series == "KXHIGHNY":
+                    return httpx.Response(200, json={"markets": [arch_ok_raw], "cursor": ""})
+                if series == "KXFAIL":
+                    return httpx.Response(500, json={"error": "arch series err"})
+                return httpx.Response(200, json={"markets": [], "cursor": ""})
+            assert params.get("mve_filter") == "exclude"
+            return httpx.Response(200, json={"markets": [arch_404_raw], "cursor": ""})
+
+        if path.endswith("/markets"):
+            series = params.get("series_ticker")
+            if series == "KXFAIL":
+                return httpx.Response(500, json={"error": "series err"})
+            if series:
+                return httpx.Response(200, json={"markets": [], "cursor": ""})
+            return httpx.Response(
+                200,
+                json={"markets": [short_1h_raw, live_ok_raw, live_extreme_raw], "cursor": ""},
+            )
+
+        if path.endswith("/markets/candlesticks"):
+            live_batch_calls += 1
+            if live_batch_calls == 1:
+                return httpx.Response(500, json={"error": "transient batch err"})
+            tickers = params["market_tickers"].split(",")
+            out = []
+            for tk in tickers:
+                if tk == "KXCPI-26JUN20-OK":
+                    out.append(
+                        {
+                            "market_ticker": tk,
+                            "candlesticks": [
+                                _make_candle_dollars(
+                                    datetime.fromtimestamp(snaps[tk] - 60, tz=UTC),
+                                    yes_bid="0.5200",
+                                    yes_ask="0.5400",
+                                    volume_fp="500.00",
+                                )
+                            ],
+                        }
+                    )
+                elif tk == "KXINX-26JUN21-EXTREME":
+                    out.append(
+                        {
+                            "market_ticker": tk,
+                            "candlesticks": [
+                                _make_candle_dollars(
+                                    datetime.fromtimestamp(snaps[tk] - 60, tz=UTC),
+                                    yes_bid="0.0000",
+                                    yes_ask="0.0100",
+                                    volume_fp="500.00",
+                                )
+                            ],
+                        }
+                    )
+            return httpx.Response(200, json={"markets": out})
+
+        if path.endswith("/historical/markets/KXHIGHNY-26JUN05-ARCH/candlesticks"):
+            return httpx.Response(
+                200,
+                json={
+                    "candlesticks": [
+                        _make_candle_dollars(
+                            datetime.fromtimestamp(snaps["KXHIGHNY-26JUN05-ARCH"] - 60, tz=UTC),
+                            yes_bid="0.6000",
+                            yes_ask="0.6200",
+                            volume_fp="400.00",
+                        )
+                    ]
+                },
+            )
+
+        if path.endswith("/historical/markets/KXFED-26JUN04-404/candlesticks"):
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.Response(404, json={"error": "unknown"})
+
+    async with KalshiClient(transport=httpx.MockTransport(handler), max_retries=0) as client:
+        # Run 1: live batch fails transiently -> arch_ok_raw succeeds, arch_404 skipped.
+        run1 = await backfill_kalshi(
+            perimeter,
+            client=client,
+            checkpoint_path=ckpt,
+            max_live_pages=3,
+            max_archived_pages=3,
+            target_series=("KXHIGHNY", "KXFAIL"),
+            oversample_factor=3.0,
+        )
+        assert [r.market_id for r in run1] == ["KXHIGHNY-26JUN05-ARCH"]
+        assert len(arch_series_params) == 2
+
+        # Run 2: live batch succeeds -> KXCPI-26JUN20-OK passes, KXINX extreme skipped.
+        run2 = await backfill_kalshi(
+            perimeter,
+            client=client,
+            checkpoint_path=ckpt,
+            max_live_pages=3,
+            max_archived_pages=3,
+            target_series=("KXHIGHNY", "KXFAIL"),
+            oversample_factor=3.0,
+        )
+        assert {r.market_id for r in run2} == {"KXHIGHNY-26JUN05-ARCH", "KXCPI-26JUN20-OK"}
+
+        # Zero pages budgets -> empty result gracefully.
+        empty_run = await backfill_kalshi(
+            perimeter,
+            client=client,
+            max_live_pages=0,
+            max_archived_pages=0,
+        )
+        assert empty_run == []
+
+
+@pytest.mark.asyncio
+async def test_kalshi_discovery_allocates_one_live_core_and_capped_archived_core() -> None:
+    """Verifies live_core=1 and archived_core<=2 with remainder routed to target_series."""
+    import asyncio
+
+    from pm_quant.ingest.backfill_kalshi import _discover_kalshi_resolved_markets
+
+    perimeter = BackfillPerimeter(
+        start_date_utc=datetime(2026, 6, 1, tzinfo=UTC),
+        end_date_utc=datetime(2026, 6, 30, 23, 59, 59, tzinfo=UTC),
+    )
+    live_core_calls = 0
+    arch_core_calls = 0
+    live_series: list[str] = []
+    arch_series: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_core_calls, arch_core_calls
+        path = request.url.path
+        params = dict(request.url.params)
+        if path.endswith("/historical/markets"):
+            if "series_ticker" in params:
+                arch_series.append(params["series_ticker"])
+                return httpx.Response(200, json={"markets": [], "cursor": ""})
+            arch_core_calls += 1
+            return httpx.Response(200, json={"markets": [], "cursor": f"arch_{arch_core_calls}"})
+        if path.endswith("/markets"):
+            if "series_ticker" in params:
+                live_series.append(params["series_ticker"])
+                return httpx.Response(200, json={"markets": [], "cursor": ""})
+            live_core_calls += 1
+            return httpx.Response(200, json={"markets": [], "cursor": f"live_{live_core_calls}"})
+        return httpx.Response(404)
+
+    target = ("S1", "S2", "S3", "S4", "S5")
+    async with KalshiClient(transport=httpx.MockTransport(handler), max_retries=0) as client:
+        await _discover_kalshi_resolved_markets(
+            client,
+            perimeter,
+            max_live_pages=4,
+            max_archived_pages=6,
+            target_series=target,
+            semaphore=asyncio.Semaphore(2),
+        )
+
+    assert live_core_calls == 1
+    assert live_series == ["S1", "S2", "S3"]
+    assert arch_core_calls == 2
+    assert arch_series == ["S1", "S2", "S3", "S4"]

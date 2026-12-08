@@ -415,6 +415,7 @@ def test_end_to_end_backfill_cli_verifier_and_hf_upload(
 
     class _MockKalshiClient(KalshiClient):
         def __init__(self, **kwargs: Any) -> None:
+            kwargs["min_interval_seconds"] = 0.0
             super().__init__(transport=httpx.MockTransport(kalshi_handler), max_retries=0, **kwargs)
 
     monkeypatch.setattr(backfill_poly_mod, "PolymarketClient", _MockPolyClient)

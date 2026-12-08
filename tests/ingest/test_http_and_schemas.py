@@ -309,6 +309,47 @@ def test_parse_retry_after_invalid_and_edge_cases() -> None:
     assert parse_retry_after("3.25") == pytest.approx(3.25)
 
 
+async def test_min_interval_seconds_paces_concurrent_requests_and_validates() -> None:
+    """AsyncRateLimitedClient enforces minimum dispatch spacing across concurrent tasks."""
+    with pytest.raises(ValueError, match="min_interval_seconds"):
+        AsyncRateLimitedClient(min_interval_seconds=-0.1)
+    with pytest.raises(ValueError, match="min_interval_seconds"):
+        AsyncRateLimitedClient(min_interval_seconds=True)
+
+    clock = 100.0
+    dispatch_times: list[float] = []
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        return clock
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal clock
+        sleeps.append(delay)
+        clock += delay
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        dispatch_times.append(clock)
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    async with AsyncRateLimitedClient(
+        transport=httpx.MockTransport(handler),
+        max_concurrency=4,
+        min_interval_seconds=0.2,
+        sleep=fake_sleep,
+        monotonic_fn=fake_monotonic,
+    ) as client:
+        responses = await asyncio.gather(
+            *(client.get(f"https://example.test/p/{i}") for i in range(4))
+        )
+
+    assert len(responses) == 4
+    assert len(dispatch_times) == 4
+    for prev, curr in zip(dispatch_times[:-1], dispatch_times[1:], strict=True):
+        assert curr - prev >= 0.2 - 1e-9
+    assert len(sleeps) >= 3
+
+
 # ---------------------------------------------------------------------------
 # Normalized schema tests
 # ---------------------------------------------------------------------------

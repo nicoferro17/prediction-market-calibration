@@ -58,7 +58,7 @@ from pm_quant.ingest.historical_schema import (
     sample_variable_tau_snapshot_ts,
 )
 from pm_quant.ingest.polymarket import (
-    POLYMARKET_GAMMA_MAX_LIMIT,
+    DEFAULT_GAMMA_LIMIT,
     POLYMARKET_MAX_CONDITION_BATCH,
     POLYMARKET_MAX_TRADES_LIMIT,
     PolymarketClient,
@@ -965,9 +965,11 @@ async def _discover_resolved_markets_chronological(
         if pages <= 0:
             return []
         async with semaphore:
+            # Gamma /markets caps page responses at 100 items server-side; passing 500
+            # triggers an early short-page break (len < limit) at offset=0.
             return await client.get_resolved_markets(
                 closed=True,
-                limit=POLYMARKET_GAMMA_MAX_LIMIT,
+                limit=DEFAULT_GAMMA_LIMIT,
                 max_pages=pages,
                 end_date_min=win_start,
                 end_date_max=win_end,
