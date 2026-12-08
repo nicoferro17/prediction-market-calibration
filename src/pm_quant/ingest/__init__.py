@@ -56,12 +56,15 @@ from pm_quant.ingest.collector import (
     collect_daily_l2,
 )
 from pm_quant.ingest.hf_sync import (
+    DEFAULT_HF_HISTORICAL_PREFIX,
     DEFAULT_HF_PATH_PREFIX,
     HF_DATASET_REPO_ENV,
     HF_TOKEN_ENV,
     HfUploadApi,
     upload_daily_parquet,
+    upload_historical_parquet,
     validate_daily_parquet_for_upload,
+    validate_historical_parquet_for_upload,
 )
 from pm_quant.ingest.historical_schema import (
     DEFAULT_BACKFILL_SEED,
@@ -167,6 +170,7 @@ __all__ = [
     "DEFAULT_DATA_API_V2_BASE_URL",
     "DEFAULT_FALLBACK_LOOKBACK_DAYS",
     "DEFAULT_GAMMA_BASE_URL",
+    "DEFAULT_HF_HISTORICAL_PREFIX",
     "DEFAULT_HF_PATH_PREFIX",
     "DEFAULT_KALSHI_BACKFILL_INTERVAL",
     "DEFAULT_KALSHI_BASE_URL",
@@ -281,7 +285,9 @@ __all__ = [
     "select_universe",
     "stratify_resolved_markets",
     "upload_daily_parquet",
+    "upload_historical_parquet",
     "validate_daily_parquet_for_upload",
+    "validate_historical_parquet_for_upload",
     "write_daily_parquet",
     "write_historical_parquet",
 ]
