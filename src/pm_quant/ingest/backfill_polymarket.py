@@ -818,6 +818,23 @@ async def _fetch_asof_price_for_market(
                     start_ts=clob_start,
                     end_ts=snapshot_ts,
                 )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    logger.warning(
+                        "Transient HTTP %d fetching CLOB fallback price history for market=%s "
+                        "token=%s: %s",
+                        exc.response.status_code,
+                        market_id,
+                        token_id,
+                        exc,
+                    )
+                    return _PriceStageOutcome(market_id=market_id, transient_error=True)
+                logger.debug(
+                    "CLOB fallback price history returned 404 for market=%s token=%s",
+                    market_id,
+                    token_id,
+                )
+                clob_points = []
             except httpx.HTTPError as exc:
                 logger.warning(
                     "Transient HTTP error fetching CLOB fallback price history for market=%s "
@@ -1083,6 +1100,10 @@ async def backfill_polymarket(
             discovered,
             perimeter,
             max_markets=candidate_budget,
+            eligibility_fn=lambda market: (
+                is_eligible_resolved_polymarket(market)
+                and sample_variable_tau_snapshot_ts(market, perimeter) is not None
+            ),
         )
         pending = [
             market
@@ -1124,10 +1145,19 @@ async def backfill_polymarket(
             if not priced_candidates:
                 continue
 
-            # Stage 2: Fetch taker-only /v2/trades in bounded mini-batches (<= 20 condition IDs).
+            # Stage 2: Sort by end_time_utc before mini-batching so /v2/trades
+            # (newest-first without an end_ts filter) does not let recent-month
+            # active markets starve earlier-month markets in the same batch.
+            ordered_candidates = sorted(
+                priced_candidates,
+                key=lambda cand: (
+                    cand.market.metadata.end_time_utc or cand.snapshot_ts_utc,
+                    cand.market.metadata.market_id,
+                ),
+            )
             batches = [
-                priced_candidates[idx : idx + trade_batch_size]
-                for idx in range(0, len(priced_candidates), trade_batch_size)
+                ordered_candidates[idx : idx + trade_batch_size]
+                for idx in range(0, len(ordered_candidates), trade_batch_size)
             ]
             batch_results = await asyncio.gather(
                 *(
@@ -1155,7 +1185,36 @@ async def backfill_polymarket(
                         condition_id,
                         cand.snapshot_ts_utc,
                     )
+                    cand_truncated = batch_truncated
+
+                    # If a multi-market batch hit the pagination cap and starved this
+                    # market below min_vol_usd, retry it isolated as a single-market call.
+                    if cand_truncated and vol_usd_le_t < perimeter.min_vol_usd and len(batch) > 1:
+                        single_result = await _fetch_trades_batch(
+                            active_client,
+                            [condition_id],
+                            max_trade_pages_per_batch=max_trade_pages_per_batch,
+                            semaphore=semaphore,
+                        )
+                        if single_result is None:
+                            continue
+                        single_trades, cand_truncated = single_result
+                        vol_usd_le_t, trade_count_le_t = compute_point_in_time_volume_usd(
+                            single_trades,
+                            condition_id,
+                            cand.snapshot_ts_utc,
+                        )
+
                     if vol_usd_le_t < perimeter.min_vol_usd:
+                        if cand_truncated:
+                            logger.warning(
+                                "Skipping market=%s without caching vol_below_min because "
+                                "/v2/trades pagination truncated before reaching min_vol_usd "
+                                "(observed vol_usd_le_t=%s)",
+                                condition_id,
+                                vol_usd_le_t,
+                            )
+                            continue
                         skipped_ids.add(condition_id)
                         _append_checkpoint_entry(
                             resolved_ckpt_path,
@@ -1170,7 +1229,7 @@ async def backfill_polymarket(
                         cand,
                         vol_usd_le_t=vol_usd_le_t,
                         trade_count_le_t=trade_count_le_t,
-                        trades_truncated=batch_truncated,
+                        trades_truncated=cand_truncated,
                     )
                     ok_records[condition_id] = record
                     _append_checkpoint_entry(

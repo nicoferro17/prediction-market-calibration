@@ -42,6 +42,8 @@ FORBIDDEN_LEAKAGE_COLUMNS: Final[frozenset[str]] = frozenset(
         "liquidity",
         "resolved_time",
         "uma_resolution_time",
+        "settlement_ts",
+        "settlement_ts_utc",
         "future_spread",
     }
 )

@@ -763,3 +763,138 @@ def test_historical_hf_sync_validation_and_token_redaction(
         assert "[REDACTED]" in str(err.value)
 
     assert SENTINEL_TOKEN not in caplog.text
+
+
+def test_verifier_enforces_buffer_tau_consistency_and_settlement_ts_leakage(
+    tmp_path: Path,
+) -> None:
+    """Invariant (e) rejects <2h buffer and tau_days mismatch; (g) rejects settlement_ts."""
+    verify_cli = _load_script_module("verify_historical_backfill", "verify_historical_backfill.py")
+    poly_path, kalshi_path = _write_valid_two_venue_parquets(tmp_path)
+    base_df = pl.concat([pl.read_parquet(poly_path), pl.read_parquet(kalshi_path)])
+
+    # (e1) Snapshot 30 minutes before end_time_utc violates 2h pre-resolution buffer.
+    inside_buffer_path = tmp_path / "inside_buffer.parquet"
+    write_historical_parquet(
+        [
+            _make_snapshot_record(
+                venue="polymarket",
+                market_id="0xinside_30m",
+                snapshot_offset=timedelta(minutes=30),
+                p_mkt=Decimal("0.55"),
+                vol_usd_le_t=Decimal("2000.00"),
+                outcome_y=1,
+            )
+        ],
+        inside_buffer_path,
+    )
+    rep_buf = verify_cli.verify_historical_backfill(inside_buffer_path)
+    assert rep_buf.ok is False
+    assert rep_buf.checks["positive_tau_and_causal_ts"] is False
+    assert verify_cli.main([str(inside_buffer_path)]) == 1
+
+    # (e2) Tampered tau_days inconsistent with (end_time_utc - snapshot_ts_utc) / 86400.
+    tau_mismatch_path = tmp_path / "tau_mismatch.parquet"
+    base_df.with_columns(
+        pl.when(pl.col("market_id") == "0xpoly_long")
+        .then(pl.lit(Decimal("9.500000"), dtype=pl.Decimal(12, 6)))
+        .otherwise(pl.col("tau_days"))
+        .alias("tau_days")
+    ).write_parquet(tau_mismatch_path)
+    rep_tau = verify_cli.verify_historical_backfill(tau_mismatch_path)
+    assert rep_tau.ok is False
+    assert rep_tau.checks["positive_tau_and_causal_ts"] is False
+
+    # (g) settlement_ts and settlement_ts_utc leakage columns must fail invariant (g).
+    for col_name in ("settlement_ts", "settlement_ts_utc"):
+        leak_path = tmp_path / f"leak_{col_name}.parquet"
+        base_df.with_columns(pl.lit("2026-07-01T00:00:00Z").alias(col_name)).write_parquet(
+            leak_path
+        )
+        rep_leak = verify_cli.verify_historical_backfill(leak_path)
+        assert rep_leak.ok is False
+        assert rep_leak.checks["valid_outcomes_and_no_leakage_columns"] is False
+        assert any(col_name in msg for msg in rep_leak.failures)
+
+
+def test_run_backfill_skips_all_hf_uploads_when_combined_verification_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With --venue all --upload-hf, zero files upload if combined cross-venue check fails."""
+    run_cli = _load_script_module("run_backfill", "run_backfill.py")
+    verify_cli = _load_script_module("verify_historical_backfill", "verify_historical_backfill.py")
+
+    poly_rec = _make_snapshot_record(
+        venue="polymarket",
+        market_id="0xpoly_gate",
+        snapshot_offset=timedelta(hours=6),
+        p_mkt=Decimal("0.45"),
+        vol_usd_le_t=Decimal("2000.00"),
+        outcome_y=1,
+    )
+    kalshi_rec = _make_snapshot_record(
+        venue="kalshi",
+        market_id="KXCPI-GATE-1",
+        snapshot_offset=timedelta(hours=8),
+        p_mkt=Decimal("0.55"),
+        vol_usd_le_t=Decimal("2500.00"),
+        outcome_y=0,
+    )
+
+    async def _fake_run_venue(
+        venue: str,
+        perimeter: BackfillPerimeter,
+        args: Any,
+    ) -> list[HistoricalSnapshotRecord]:
+        return [poly_rec] if venue == "polymarket" else [kalshi_rec]
+
+    real_verify = verify_cli.verify_historical_backfill
+    verify_calls: list[Any] = []
+
+    def _fail_combined_verify(parquet_inputs: Any, **kwargs: Any) -> Any:
+        verify_calls.append(parquet_inputs)
+        if isinstance(parquet_inputs, list):
+            report = real_verify(parquet_inputs, **kwargs)
+            return verify_cli.HistoricalVerificationReport(
+                matched_files=report.matched_files,
+                total_size_bytes=report.total_size_bytes,
+                total_rows=report.total_rows,
+                rows_by_venue=report.rows_by_venue,
+                rows_by_category=report.rows_by_category,
+                rows_by_tau_bucket=report.rows_by_tau_bucket,
+                short_tau_lt_1d_count=report.short_tau_lt_1d_count,
+                truncated_volume_count=report.truncated_volume_count,
+                checks={**report.checks, "no_duplicates": False},
+                failures=("(b) Simulated combined verification failure.",),
+                allow_no_short_tau=report.allow_no_short_tau,
+            )
+        return real_verify(parquet_inputs, **kwargs)
+
+    fake_api = _FakeHfApi()
+    monkeypatch.setattr(run_cli, "_run_venue_backfill", _fake_run_venue)
+    monkeypatch.setattr(verify_cli, "verify_historical_backfill", _fail_combined_verify)
+    monkeypatch.setattr(hf_sync_mod, "HfApi", lambda token: fake_api)
+    monkeypatch.setenv(HF_DATASET_REPO_ENV, TEST_REPO_ID)
+    monkeypatch.setenv(HF_TOKEN_ENV, SENTINEL_TOKEN)
+
+    rc = run_cli.main(
+        [
+            "--venue",
+            "all",
+            "--start-date",
+            "2026-06-01",
+            "--end-date",
+            "2026-07-01",
+            "--max-markets-per-venue",
+            "1",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--checkpoint-dir",
+            str(tmp_path / "ckpt"),
+            "--upload-hf",
+        ]
+    )
+    assert rc == 1
+    assert len(verify_calls) == 3  # polymarket, kalshi, combined
+    assert fake_api.calls == []  # ZERO uploads before combined verification passes!

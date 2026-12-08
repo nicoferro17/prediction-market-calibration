@@ -834,9 +834,9 @@ def test_kalshi_candlestick_and_eligibility_defensive_edge_cases() -> None:
     assert _parse_candle_timestamp_utc(aware_dt) == aware_dt
     assert _parse_candle_timestamp_utc(datetime(2026, 6, 15, 12, 0, 0)) is None
     assert _parse_candle_timestamp_utc(math.nan) is None
-    assert _parse_candle_timestamp_utc(1_781_524_800_000) is not None
+    assert _parse_candle_timestamp_utc(1_781_524_800_000) == aware_dt
     assert _parse_candle_timestamp_utc("   ") is None
-    assert _parse_candle_timestamp_utc("1781524800") is not None
+    assert _parse_candle_timestamp_utc("1781524800") == aware_dt
     assert _parse_candle_timestamp_utc("2026-06-15T12:00:00Z") == aware_dt
     assert _parse_candle_timestamp_utc("2026-06-15T12:00:00") == aware_dt
     assert _parse_candle_timestamp_utc("not-a-timestamp") is None

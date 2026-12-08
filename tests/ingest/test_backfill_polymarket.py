@@ -1078,16 +1078,16 @@ async def test_backfill_polymarket_guard_skips_checkpoint_and_v2_404_fallback(
             ("2026-01-01T00:00:00Z", "2026-01-31T23:59:59Z"),
         ]
 
-        # All 3 permanent skips are recorded in checkpoint with skip_reason.
+        # Short-lived (<2h) market is filtered BEFORE stratification (never reaches checkpoint);
+        # permanent guard skips are recorded with skip_reason.
         entries = [json.loads(line) for line in ckpt.read_text(encoding="utf-8").splitlines()]
         by_mid = {e["market_id"]: e for e in entries}
-        assert by_mid["0xshort_life"]["status"] == "skipped"
-        assert by_mid["0xshort_life"]["skip_reason"] == "no_valid_snapshot_ts"
+        assert "0xshort_life" not in by_mid
         assert by_mid["0xno_price"]["skip_reason"] == "no_price_history"
         assert by_mid["0xlow_vol"]["skip_reason"] == "vol_below_min"
         assert by_mid["0xok_404_clob"]["status"] == "ok"
 
-        # Second run skips ALL 3 previously skipped markets and the ok market (0 price/trade calls).
+        # Second run skips ALL previously skipped/ok markets (0 price/trade calls).
         price_calls.clear()
         trade_calls.clear()
         run_2 = await backfill_polymarket(perimeter, client=client, checkpoint_path=ckpt)
@@ -1235,3 +1235,224 @@ async def test_gamma_discovery_uses_default_limit_100_and_paginates() -> None:
     assert all(call["limit"] == "100" for call in gamma_calls)
     assert len(records) == 2
     assert len({r.market_id for r in records}) == 2
+
+
+@pytest.mark.asyncio
+async def test_polymarket_trade_batch_starvation_fallback_and_truncated_skip_protection(
+    tmp_path: Path,
+) -> None:
+    """Truncated batches retry starved markets solo; truncated below-min stays uncached."""
+    perimeter = BackfillPerimeter(
+        start_date_utc=datetime(2026, 6, 1, tzinfo=UTC),
+        end_date_utc=datetime(2026, 8, 31, 23, 59, 59, tzinfo=UTC),
+        max_markets_per_venue=3,
+        min_vol_usd=Decimal("1000"),
+        seed=42,
+    )
+    ckpt = tmp_path / "starvation.jsonl"
+
+    raw_old = _make_gamma_closed_payload(
+        "0xstarved_old",
+        category="Economics",
+        start_date="2026-05-01T00:00:00Z",
+        end_date="2026-06-15T12:00:00Z",
+    )
+    raw_whale = _make_gamma_closed_payload(
+        "0xrecent_whale",
+        category="Politics",
+        start_date="2026-07-01T00:00:00Z",
+        end_date="2026-08-20T12:00:00Z",
+    )
+    raw_still_trunc = _make_gamma_closed_payload(
+        "0xstill_trunc",
+        category="Weather",
+        start_date="2026-07-01T00:00:00Z",
+        end_date="2026-08-25T12:00:00Z",
+    )
+
+    snaps: dict[str, int] = {}
+    for raw in (raw_old, raw_whale, raw_still_trunc):
+        res = parse_gamma_resolved_market(raw)
+        assert res is not None
+        ts = sample_variable_tau_snapshot_ts(res, perimeter)
+        assert ts is not None
+        snaps[res.metadata.market_id] = int(ts.timestamp())
+
+    trade_queries: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.host == "gamma-api.polymarket.com":
+            win_start = params["end_date_min"]
+            if win_start.startswith("2026-06"):
+                return httpx.Response(200, json=[raw_old])
+            if win_start.startswith("2026-08"):
+                return httpx.Response(200, json=[raw_whale, raw_still_trunc])
+            return httpx.Response(200, json=[])
+
+        if (
+            request.url.host == "data-api.polymarket.com"
+            and request.url.path == "/v2/prices-history"
+        ):
+            cid = params["token_id"].removeprefix("tok_yes_")
+            return httpx.Response(
+                200,
+                json={"data": [{"timestamp": snaps[cid] - 60, "price": "0.50"}]},
+            )
+
+        if request.url.host == "data-api.polymarket.com" and request.url.path == "/v2/trades":
+            conds = params["condition"].split(",")
+            trade_queries.append(conds)
+            if len(conds) > 1:
+                # Multi-market batch: recent whale dominates and saturates max_pages=1,
+                # starving 0xstarved_old and 0xstill_trunc completely!
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "condition_id": "0xrecent_whale",
+                                "token_id": "tok_yes_0xrecent_whale",
+                                "price": "0.50",
+                                "size": "4000",
+                                "usdc_size": "2000",
+                                "timestamp": snaps["0xrecent_whale"] - 30,
+                                "side": "BUY",
+                            }
+                        ],
+                        "pagination": {"has_more": True, "next_cursor": "more_pages"},
+                    },
+                )
+            # Isolated single-market fallback!
+            cid = conds[0]
+            if cid == "0xstarved_old":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "condition_id": cid,
+                                "token_id": f"tok_yes_{cid}",
+                                "price": "0.50",
+                                "size": "3000",
+                                "usdc_size": "1500",
+                                "timestamp": snaps[cid] - 30,
+                                "side": "BUY",
+                            }
+                        ],
+                        "pagination": {"has_more": False, "next_cursor": None},
+                    },
+                )
+            # Single-market still truncated before reaching pre-t_i trades -> must NOT cache skip!
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "condition_id": cid,
+                            "token_id": f"tok_yes_{cid}",
+                            "price": "0.50",
+                            "size": "200",
+                            "usdc_size": "100",
+                            "timestamp": snaps[cid] - 30,
+                            "side": "BUY",
+                        }
+                    ],
+                    "pagination": {"has_more": True, "next_cursor": "still_more"},
+                },
+            )
+
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async with PolymarketClient(transport=httpx.MockTransport(handler), max_retries=0) as client:
+        records = await backfill_polymarket(
+            perimeter,
+            client=client,
+            checkpoint_path=ckpt,
+            max_trade_pages_per_batch=1,
+            trade_batch_size=5,
+        )
+
+    # First query is temporally sorted by end_time_utc: old -> whale -> still_trunc.
+    assert trade_queries[0] == ["0xstarved_old", "0xrecent_whale", "0xstill_trunc"]
+    # Both starved markets triggered isolated single-market retries.
+    assert ["0xstarved_old"] in trade_queries[1:]
+    assert ["0xstill_trunc"] in trade_queries[1:]
+
+    by_id = {r.market_id: r for r in records}
+    assert set(by_id.keys()) == {"0xstarved_old", "0xrecent_whale"}
+    assert by_id["0xstarved_old"].vol_usd_le_t == Decimal("1500")
+    assert by_id["0xstarved_old"].trades_truncated is False
+    assert by_id["0xrecent_whale"].trades_truncated is True
+
+    # 0xstill_trunc must NOT be permanently cached as vol_below_min in the checkpoint!
+    ckpt_entries = [json.loads(line) for line in ckpt.read_text(encoding="utf-8").splitlines()]
+    assert all(e["market_id"] != "0xstill_trunc" for e in ckpt_entries)
+
+
+@pytest.mark.asyncio
+async def test_polymarket_clob_404_skip_transient_errors_and_corrupt_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """CLOB 404 skips cleanly, CLOB/trades 503 stay uncached, corrupt mid-JSON raises."""
+    perimeter = BackfillPerimeter(
+        start_date_utc=datetime(2026, 6, 1, tzinfo=UTC),
+        end_date_utc=datetime(2026, 6, 30, 23, 59, 59, tzinfo=UTC),
+        max_markets_per_venue=3,
+        min_vol_usd=Decimal("100"),
+        seed=5,
+    )
+    ckpt = tmp_path / "clob_404.jsonl"
+
+    raw_clob_404 = _make_gamma_closed_payload("0xclob_404")
+    raw_clob_503 = _make_gamma_closed_payload("0xclob_503")
+    raw_trades_503 = _make_gamma_closed_payload("0xtrades_503")
+
+    snaps: dict[str, int] = {}
+    for raw in (raw_clob_404, raw_clob_503, raw_trades_503):
+        res = parse_gamma_resolved_market(raw)
+        assert res is not None
+        ts = sample_variable_tau_snapshot_ts(res, perimeter)
+        assert ts is not None
+        snaps[res.metadata.market_id] = int(ts.timestamp())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        if request.url.host == "gamma-api.polymarket.com":
+            return httpx.Response(200, json=[raw_clob_404, raw_clob_503, raw_trades_503])
+        if request.url.path == "/v2/prices-history":
+            tid = params["token_id"]
+            if tid == "tok_yes_0xtrades_503":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"timestamp": snaps["0xtrades_503"] - 60, "price": "0.52"}]},
+                )
+            return httpx.Response(404, json={"error": "not found"})
+        if request.url.host == "clob.polymarket.com" and request.url.path == "/prices-history":
+            if params["market"] == "tok_yes_0xclob_404":
+                return httpx.Response(404, json={"error": "delisted"})
+            return httpx.Response(503, json={"error": "temporary"})
+        if request.url.path == "/v2/trades":
+            return httpx.Response(503, json={"error": "temporary"})
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async with PolymarketClient(transport=httpx.MockTransport(handler), max_retries=0) as client:
+        records = await backfill_polymarket(perimeter, client=client, checkpoint_path=ckpt)
+    assert records == []
+
+    # Only CLOB 404 is permanently skipped; CLOB 503 and /v2/trades 503 are NOT cached!
+    entries = [json.loads(line) for line in ckpt.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 1
+    assert entries[0]["market_id"] == "0xclob_404"
+    assert entries[0]["status"] == "skipped"
+    assert entries[0]["skip_reason"] == "no_price_history"
+
+    # Non-trailing corrupt JSONL line raises ValueError immediately.
+    corrupt_ckpt = tmp_path / "corrupt_mid.jsonl"
+    corrupt_ckpt.write_text(
+        "{bad json line\n" + ckpt.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    async with PolymarketClient(transport=httpx.MockTransport(handler), max_retries=0) as client:
+        with pytest.raises(ValueError, match="Corrupt JSON on line 1"):
+            await backfill_polymarket(perimeter, client=client, checkpoint_path=corrupt_ckpt)

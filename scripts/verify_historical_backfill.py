@@ -33,17 +33,24 @@ from typing import Final, cast
 
 import duckdb
 
-from pm_quant.ingest.backfill_guards import FORBIDDEN_LEAKAGE_COLUMNS, TAU_BUCKET_ORDER
+from pm_quant.ingest.backfill_guards import (
+    FORBIDDEN_LEAKAGE_COLUMNS,
+    TAU_BUCKET_ORDER,
+    TAU_CONSISTENCY_TOLERANCE,
+)
 from pm_quant.ingest.historical_schema import (
     DEFAULT_MAX_PRICE,
     DEFAULT_MIN_PRICE,
     DEFAULT_MIN_VOL_USD,
+    DEFAULT_PRE_RESOLUTION_BUFFER_HOURS,
 )
 from pm_quant.ingest.schemas import SCHEMA_VERSION, MarketMetadata, Venue
 from pm_quant.ingest.universe import is_short_term_crypto
 
 DEFAULT_HISTORICAL_GLOB: Final[str] = "data/historical/*.parquet"
 _VALID_VENUES: Final[frozenset[str]] = frozenset({"polymarket", "kalshi"})
+_MICROSECONDS_PER_HOUR: Final[int] = 3_600_000_000
+_MICROSECONDS_PER_DAY_FLOAT: Final[float] = 86_400_000_000.0
 
 _REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
     "schema_version",
@@ -138,6 +145,16 @@ def _parse_decimal_arg(raw: str) -> Decimal:
     return dec
 
 
+def _parse_positive_int_arg(raw: str) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value {raw!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1, got {value}")
+    return value
+
+
 def verify_historical_backfill(
     parquet_inputs: str | Path | Sequence[str | Path],
     *,
@@ -145,9 +162,16 @@ def verify_historical_backfill(
     min_vol_usd: Decimal = DEFAULT_MIN_VOL_USD,
     min_price: Decimal = DEFAULT_MIN_PRICE,
     max_price: Decimal = DEFAULT_MAX_PRICE,
+    pre_resolution_buffer_hours: int = DEFAULT_PRE_RESOLUTION_BUFFER_HOURS,
     allow_no_short_tau: bool = False,
 ) -> HistoricalVerificationReport:
     """Verify the 8 hard historical backfill invariants via DuckDB ``union_by_name=true``."""
+    if isinstance(pre_resolution_buffer_hours, bool) or pre_resolution_buffer_hours < 1:
+        raise ValueError(
+            "pre_resolution_buffer_hours must be an integer >= 1, "
+            f"got {pre_resolution_buffer_hours!r}"
+        )
+
     patterns: tuple[str | Path, ...] = (
         (parquet_inputs,) if isinstance(parquet_inputs, str | Path) else tuple(parquet_inputs)
     )
@@ -279,20 +303,26 @@ def verify_historical_backfill(
                 f"[{min_price}, {max_price}] (or NULL)."
             )
 
-        # (e) 100% of rows satisfy tau_days > 0 and snapshot_ts_utc < end_time_utc.
+        # (e) 100% of rows satisfy tau_days > 0, snapshot_ts_utc <= end_time_utc - buffer,
+        # and tau_days consistent with (end_time_utc - snapshot_ts_utc) / 86400.
+        min_buffer_us = pre_resolution_buffer_hours * _MICROSECONDS_PER_HOUR
         bad_tau_row = con.execute(
             "SELECT COUNT(*) FROM historical "
             "WHERE tau_days IS NULL OR tau_days <= 0 "
             "   OR snapshot_ts_utc IS NULL OR end_time_utc IS NULL "
-            "   OR snapshot_ts_utc >= end_time_utc"
+            "   OR snapshot_ts_utc >= end_time_utc "
+            "   OR DATE_DIFF('microsecond', snapshot_ts_utc, end_time_utc) < ? "
+            "   OR ABS(CAST(tau_days AS DOUBLE) - "
+            "          (DATE_DIFF('microsecond', snapshot_ts_utc, end_time_utc) / ?)) > ?",
+            [min_buffer_us, _MICROSECONDS_PER_DAY_FLOAT, float(TAU_CONSISTENCY_TOLERANCE)],
         ).fetchone()
         bad_tau_count = int(bad_tau_row[0]) if bad_tau_row is not None else 0
         if total_rows > 0 and bad_tau_count == 0:
             checks["positive_tau_and_causal_ts"] = True
         elif bad_tau_count > 0:
             failures.append(
-                f"(e) Found {bad_tau_count} row(s) violating tau_days > 0 and "
-                "snapshot_ts_utc < end_time_utc."
+                f"(e) Found {bad_tau_count} row(s) violating tau_days > 0, "
+                f"{pre_resolution_buffer_hours}h anti-oracle buffer, or tau_days consistency."
             )
 
         # (f) Presence of tau < 1d rows (configurable via allow_no_short_tau).
@@ -428,7 +458,7 @@ def format_markdown_summary(report: HistoricalVerificationReport) -> str:
         ("price_in_bounds", "(d) 100% of rows have `p_mkt` within `[min_price, max_price]`"),
         (
             "positive_tau_and_causal_ts",
-            "(e) 100% of rows have `tau_days > 0` & `snapshot_ts_utc < end_time_utc`",
+            "(e) 100% of rows satisfy `tau_days > 0`, pre-resolution buffer, & `tau` consistency",
         ),
         (
             "short_tau_lt_1d_coverage",
@@ -518,6 +548,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Maximum allowed p_mkt bound (default: {DEFAULT_MAX_PRICE}).",
     )
     parser.add_argument(
+        "--pre-resolution-buffer-hours",
+        type=_parse_positive_int_arg,
+        default=DEFAULT_PRE_RESOLUTION_BUFFER_HOURS,
+        help=(
+            "Minimum pre-resolution anti-oracle buffer in hours "
+            f"(default: {DEFAULT_PRE_RESOLUTION_BUFFER_HOURS})."
+        ),
+    )
+    parser.add_argument(
         "--allow-no-short-tau",
         action="store_true",
         default=False,
@@ -550,6 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_vol_usd=args.min_vol_usd,
             min_price=args.min_price,
             max_price=args.max_price,
+            pre_resolution_buffer_hours=args.pre_resolution_buffer_hours,
             allow_no_short_tau=args.allow_no_short_tau,
         )
     except Exception as exc:

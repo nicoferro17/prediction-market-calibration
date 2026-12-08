@@ -528,6 +528,7 @@ def test_assert_no_leakage_columns_blocks_forbidden_columns_and_duplicates() -> 
     clean_frame = historical_records_to_frame(clean_records)
     assert_no_leakage_columns(clean_frame)
 
+    assert {"settlement_ts", "settlement_ts_utc"}.issubset(FORBIDDEN_LEAKAGE_COLUMNS)
     for forbidden_col in sorted(FORBIDDEN_LEAKAGE_COLUMNS):
         leaky_frame = clean_frame.with_columns(pl.lit(123.0).alias(forbidden_col))
         with pytest.raises(ValueError, match="Forbidden anti-leakage column"):
@@ -536,6 +537,12 @@ def test_assert_no_leakage_columns_blocks_forbidden_columns_and_duplicates() -> 
     upper_leaky = clean_frame.with_columns(pl.lit(999.0).alias("GAMMA_VOLUME"))
     with pytest.raises(ValueError, match="GAMMA_VOLUME"):
         assert_no_leakage_columns(upper_leaky)
+
+    upper_settlement = clean_frame.with_columns(
+        pl.lit("2026-10-01T00:00:00Z").alias("SETTLEMENT_TS")
+    )
+    with pytest.raises(ValueError, match="SETTLEMENT_TS"):
+        assert_no_leakage_columns(upper_settlement)
 
     dup_frame = pl.concat([clean_frame, clean_frame.head(1)])
     with pytest.raises(ValueError, match="duplicate"):

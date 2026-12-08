@@ -143,7 +143,7 @@ class AsyncRateLimitedClient:
             monotonic_fn if monotonic_fn is not None else time.monotonic
         )
         self._rate_lock = asyncio.Lock()
-        self._next_request_at = 0.0
+        self._next_request_at = -math.inf
         self._client = httpx.AsyncClient(
             base_url=base_url,
             timeout=resolved_timeout,
@@ -222,9 +222,9 @@ class AsyncRateLimitedClient:
     ) -> httpx.Response:
         """Send an HTTP request with concurrency limiting and automatic retry/backoff."""
         for attempt in range(self._max_retries + 1):
-            await self._acquire_rate_slot()
             try:
                 async with self._semaphore:
+                    await self._acquire_rate_slot()
                     response = await self._client.request(
                         method,
                         url,

@@ -426,7 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("polymarket", "kalshi") if args.venue == "all" else (cast(Venue, args.venue),)
     )
 
-    verified_paths: list[Path] = []
+    verified_entries: list[tuple[Venue, Path]] = []
     for venue in target_venues:
         try:
             raw_records = asyncio.run(_run_venue_backfill(venue, perimeter, args))
@@ -444,6 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_vol_usd=perimeter.min_vol_usd,
                 min_price=perimeter.min_price,
                 max_price=perimeter.max_price,
+                pre_resolution_buffer_hours=perimeter.pre_resolution_buffer_hours,
                 allow_no_short_tau=args.allow_no_short_tau,
             )
             print(verifier.format_markdown_summary(report), end="")
@@ -453,44 +454,52 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            verified_paths.append(output_path)
-
-            if args.upload_hf and args.dry_run:
-                msg = (
-                    f"Skipping Hugging Face upload for {output_path.name} "
-                    "because --dry-run is active."
-                )
-                logger.info(msg)
-                print(f"INFO: {msg}")
-            elif args.upload_hf:
-                upload_ref = upload_historical_parquet(
-                    output_path,
-                    repo_id=args.hf_repo,
-                )
-                print(f"HF upload ({venue}): {upload_ref}")
+            verified_entries.append((venue, output_path))
         except Exception as exc:
             print(f"ERROR: Historical backfill failed for {venue}: {exc}", file=sys.stderr)
             return 1
 
-    if args.venue == "all" and len(verified_paths) == 2:
+    if args.venue == "all" and len(verified_entries) == 2:
         try:
             combined_report = verifier.verify_historical_backfill(
-                verified_paths,
+                [path for _, path in verified_entries],
                 min_vol_usd=perimeter.min_vol_usd,
                 min_price=perimeter.min_price,
                 max_price=perimeter.max_price,
+                pre_resolution_buffer_hours=perimeter.pre_resolution_buffer_hours,
                 allow_no_short_tau=args.allow_no_short_tau,
             )
             print(verifier.format_markdown_summary(combined_report), end="")
             if not combined_report.ok:
                 print(
-                    "ERROR: Combined cross-venue DuckDB verification failed.",
+                    "ERROR: Combined cross-venue DuckDB verification failed; skipping HF upload.",
                     file=sys.stderr,
                 )
                 return 1
         except Exception as exc:
             print(f"ERROR: Cross-venue verification failed: {exc}", file=sys.stderr)
             return 1
+
+    for venue, output_path in verified_entries:
+        if args.upload_hf and args.dry_run:
+            msg = (
+                f"Skipping Hugging Face upload for {output_path.name} because --dry-run is active."
+            )
+            logger.info(msg)
+            print(f"INFO: {msg}")
+        elif args.upload_hf:
+            try:
+                upload_ref = upload_historical_parquet(
+                    output_path,
+                    repo_id=args.hf_repo,
+                )
+            except Exception as exc:
+                print(
+                    f"ERROR: Hugging Face historical upload failed for {venue}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"HF upload ({venue}): {upload_ref}")
 
     return 0
 

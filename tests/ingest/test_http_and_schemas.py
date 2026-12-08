@@ -350,6 +350,50 @@ async def test_min_interval_seconds_paces_concurrent_requests_and_validates() ->
     assert len(sleeps) >= 3
 
 
+async def test_min_interval_seconds_prevents_burst_after_semaphore_queue() -> None:
+    """Requests queued behind slow in-flight calls remain spaced by min_interval_seconds."""
+    clock = 0.0
+    dispatch_times: list[float] = []
+    release_first_wave = asyncio.Event()
+    in_flight_first_wave = 0
+
+    def fake_monotonic() -> float:
+        return clock
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+        await asyncio.sleep(0)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight_first_wave, clock
+        dispatch_times.append(clock)
+        if request.url.path in ("/p/0", "/p/1"):
+            in_flight_first_wave += 1
+            if in_flight_first_wave == 2:
+                # Simulate slow responses completing together after 1.0s while tasks 2..5 queue.
+                clock += 1.0
+                release_first_wave.set()
+            await release_first_wave.wait()
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    async with AsyncRateLimitedClient(
+        transport=httpx.MockTransport(handler),
+        max_concurrency=2,
+        min_interval_seconds=0.2,
+        sleep=fake_sleep,
+        monotonic_fn=fake_monotonic,
+    ) as client:
+        responses = await asyncio.gather(
+            *(client.get(f"https://example.test/p/{i}") for i in range(6))
+        )
+
+    assert len(responses) == 6
+    assert len(dispatch_times) == 6
+    for prev, curr in zip(dispatch_times[:-1], dispatch_times[1:], strict=True):
+        assert curr - prev >= 0.2 - 1e-9
+
+
 # ---------------------------------------------------------------------------
 # Normalized schema tests
 # ---------------------------------------------------------------------------
