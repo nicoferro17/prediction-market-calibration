@@ -237,3 +237,54 @@ class KLKellyBridgeResult:
     mean_kl_divergence: float
     mean_kelly_growth_rate: float
     max_abs_bridge_gap: float
+
+
+@dataclass(frozen=True, slots=True)
+class ReliabilityBin:
+    """Summary statistics for a single non-empty reliability diagram bin."""
+
+    bin_index: int
+    lower_edge: float
+    upper_edge: float
+    count: int
+    weight: float
+    mean_pred: float
+    empirical_freq: float
+    abs_gap: float
+    std_err: float
+
+
+@dataclass(frozen=True, slots=True)
+class ReliabilityCurve:
+    """Binned reliability curve and summary calibration errors (ECE, MCE, RMSCE).
+
+    Empty bins are omitted from ``bins``, so every entry has ``count >= 1`` and
+    finite statistics, and ``sum(b.weight for b in bins) == 1.0``.
+    """
+
+    strategy: ReliabilityStrategy
+    n_bins_requested: int
+    bins: tuple[ReliabilityBin, ...]
+    n_obs: int
+    ece: float
+    mce: float
+    rmsce: float
+
+
+@dataclass(frozen=True, slots=True)
+class SpiegelhalterResult:
+    """Result of the Spiegelhalter (1986) two-sided z-test for global calibration.
+
+    When ``variance_null <= 1e-30`` (e.g., all ``p == 0.5`` or all ``p in {0, 1}``),
+    ``is_degenerate`` is ``True``, ``std_null`` is ``0.0``, and ``z_stat`` / ``p_value``
+    are ``nan``.
+    """
+
+    brier_score: float
+    expected_brier_null: float
+    variance_null: float
+    std_null: float
+    z_stat: float
+    p_value: float
+    is_degenerate: bool
+    n_obs: int
