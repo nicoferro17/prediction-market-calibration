@@ -1,11 +1,19 @@
-"""Strictly proper scoring rules for binary probabilistic forecasts.
+"""Strictly proper scoring rules and the KL-divergence <-> Kelly bridge.
 
-Block 1 implements Brier Score, Brier Skill Score (BSS), and the exact Murphy
-(1973) decomposition (reliability, resolution, uncertainty, and explicit
-within-bin residual for continuous binned forecasts).
+Implements:
+- Brier Score, Brier Skill Score (BSS), and exact Murphy (1973) decomposition
+  with explicit within-bin residual (WBR).
+- Natural-logarithm (nats) Log-Loss with symmetric ``eps`` clipping for
+  numerical stability as ``p -> 0`` or ``p -> 1``.
+- Binary Shannon entropy ``H(p)``, Bernoulli KL-divergence ``D_KL(p* || p_mkt)``,
+  and the explicit frictionless Kelly log-wealth growth rate verifying
+  ``Delta_G_Kelly(p*, p_mkt) == D_KL(p* || p_mkt)``.
 """
 
 from __future__ import annotations
+
+import math
+from typing import Final
 
 import numpy as np
 from numpy.typing import NDArray
@@ -13,10 +21,44 @@ from numpy.typing import NDArray
 from pm_quant.evaluation.types import (
     BinningStrategy,
     ForecastInput,
+    KLKellyBridgeResult,
     MurphyDecomposition,
     _assign_bins,
     validate_binary_forecasts,
+    validate_probabilities,
 )
+
+DEFAULT_LOG_LOSS_EPS: Final[float] = 1e-15
+
+
+def _validate_eps(eps: float) -> float:
+    """Validate Log-Loss/KL clipping epsilon strictly inside ``(0.0, 0.5)``."""
+    if isinstance(eps, bool) or not isinstance(eps, int | float):
+        raise ValueError(f"eps must be a finite float in (0.0, 0.5), got {eps!r}")
+    eps_f = float(eps)
+    if not math.isfinite(eps_f) or eps_f <= 0.0 or eps_f >= 0.5:
+        raise ValueError(f"eps must satisfy 0.0 < eps < 0.5, got {eps!r}")
+    return eps_f
+
+
+def _validate_probability_pair(
+    p_true: ForecastInput,
+    p_mkt: ForecastInput,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Validate two equal-length 1D probability vectors in ``[0.0, 1.0]``."""
+    p_true_arr = validate_probabilities(p_true, name="p_true")
+    p_mkt_arr = validate_probabilities(p_mkt, name="p_mkt")
+    if p_true_arr.shape[0] != p_mkt_arr.shape[0]:
+        raise ValueError(
+            f"p_true and p_mkt must have the same length, got len(p_true)={p_true_arr.shape[0]} "
+            f"and len(p_mkt)={p_mkt_arr.shape[0]}"
+        )
+    return p_true_arr, p_mkt_arr
+
+
+# ---------------------------------------------------------------------------
+# Brier Score, Brier Skill Score, and exact Murphy decomposition
+# ---------------------------------------------------------------------------
 
 
 def brier_score_per_obs(
@@ -126,4 +168,216 @@ def murphy_decomposition(
         n_obs=n_obs,
         n_non_empty_bins=n_non_empty,
         strategy=strategy,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Log-Loss (nats), Shannon Entropy, KL-Divergence, and Kelly Growth Bridge
+# ---------------------------------------------------------------------------
+
+
+def log_loss_per_obs(
+    y: ForecastInput,
+    p: ForecastInput,
+    *,
+    eps: float = DEFAULT_LOG_LOSS_EPS,
+) -> NDArray[np.float64]:
+    """Return per-observation natural-log (nats) Log-Loss with symmetric ``eps`` clipping.
+
+    Clips the probability assigned to the realized outcome symmetrically into
+    ``[eps, 1.0 - eps]`` so ``LogLoss(1, 0) == LogLoss(0, 1) == -ln(eps)`` without
+    IEEE-754 cancellation asymmetry or ``RuntimeWarning``.
+    """
+    eps_f = _validate_eps(eps)
+    y_arr, p_arr = validate_binary_forecasts(y, p)
+
+    p_yes = np.clip(p_arr, eps_f, 1.0 - eps_f)
+    p_no = np.clip(1.0 - p_arr, eps_f, 1.0 - eps_f)
+    realized_prob = np.where(y_arr == 1.0, p_yes, p_no)
+    return np.asarray(-np.log(realized_prob), dtype=np.float64)
+
+
+def log_loss(
+    y: ForecastInput,
+    p: ForecastInput,
+    *,
+    eps: float = DEFAULT_LOG_LOSS_EPS,
+) -> float:
+    """Return the mean binary Log-Loss in nats, bounded in ``[0, -ln(eps)]``."""
+    return float(np.mean(log_loss_per_obs(y, p, eps=eps)))
+
+
+def binary_entropy(p: ForecastInput) -> NDArray[np.float64]:
+    """Return binary Shannon entropy ``H(p) = -p ln(p) - (1-p) ln(1-p)`` in nats.
+
+    Uses the exact boundary convention ``0 * ln(0) = 0`` with zero warnings,
+    returning values in ``[0.0, ln(2)]``.
+    """
+    p_arr = validate_probabilities(p, name="p")
+    out = np.zeros_like(p_arr, dtype=np.float64)
+    interior = (p_arr > 0.0) & (p_arr < 1.0)
+    if bool(np.any(interior)):
+        p_in = p_arr[interior]
+        out[interior] = -(p_in * np.log(p_in) + (1.0 - p_in) * np.log1p(-p_in))
+    return out
+
+
+def _bernoulli_cross_entropy_arr(
+    p_true: NDArray[np.float64],
+    p_mkt: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Compute ``H(p_true, p_mkt) = -p_true ln(p_mkt) - (1-p_true) ln(1-p_mkt)`` safely."""
+    out = np.zeros_like(p_true, dtype=np.float64)
+
+    t1_inf = (p_true > 0.0) & (p_mkt == 0.0)
+    t1_ok = (p_true > 0.0) & (p_mkt > 0.0)
+    if bool(np.any(t1_ok)):
+        out[t1_ok] -= p_true[t1_ok] * np.log(p_mkt[t1_ok])
+    if bool(np.any(t1_inf)):
+        out[t1_inf] = np.inf
+
+    t2_inf = (p_true < 1.0) & (p_mkt == 1.0)
+    t2_ok = (p_true < 1.0) & (p_mkt < 1.0)
+    if bool(np.any(t2_ok)):
+        out[t2_ok] -= (1.0 - p_true[t2_ok]) * np.log1p(-p_mkt[t2_ok])
+    if bool(np.any(t2_inf)):
+        out[t2_inf] = np.inf
+
+    return out
+
+
+def kl_divergence_bernoulli(
+    p_true: ForecastInput,
+    p_mkt: ForecastInput,
+    *,
+    eps: float | None = None,
+) -> NDArray[np.float64]:
+    """Return Bernoulli KL-divergence ``D_KL(p_true || p_mkt)`` in nats.
+
+    When ``eps is None``, applies the exact limit convention ``0 * ln(0 / q) = 0``,
+    returning ``0.0`` whenever ``p_true == p_mkt`` (including at ``0`` and ``1``)
+    and ``+inf`` when ``p_mkt in {0, 1}`` with ``p_true != p_mkt``, without NaNs
+    or IEEE-754 ``RuntimeWarning``. When ``eps is not None``, clips ``p_mkt`` to
+    ``[eps, 1.0 - eps]`` first.
+    """
+    p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
+    if eps is not None:
+        eps_f = _validate_eps(eps)
+        p_mkt_eff = np.clip(p_mkt_arr, eps_f, 1.0 - eps_f)
+    else:
+        p_mkt_eff = p_mkt_arr
+
+    term1 = np.zeros_like(p_true_arr, dtype=np.float64)
+    t1_inf = (p_true_arr > 0.0) & (p_mkt_eff == 0.0)
+    t1_ok = (p_true_arr > 0.0) & (p_mkt_eff > 0.0)
+    if bool(np.any(t1_ok)):
+        term1[t1_ok] = p_true_arr[t1_ok] * np.log(p_true_arr[t1_ok] / p_mkt_eff[t1_ok])
+    if bool(np.any(t1_inf)):
+        term1[t1_inf] = np.inf
+
+    term2 = np.zeros_like(p_true_arr, dtype=np.float64)
+    t2_inf = (p_true_arr < 1.0) & (p_mkt_eff == 1.0)
+    t2_ok = (p_true_arr < 1.0) & (p_mkt_eff < 1.0)
+    if bool(np.any(t2_ok)):
+        q_true = 1.0 - p_true_arr[t2_ok]
+        q_mkt = 1.0 - p_mkt_eff[t2_ok]
+        term2[t2_ok] = q_true * np.log(q_true / q_mkt)
+    if bool(np.any(t2_inf)):
+        term2[t2_inf] = np.inf
+
+    kl = term1 + term2
+    return np.asarray(np.maximum(0.0, kl), dtype=np.float64)
+
+
+def frictionless_kelly_growth_rate(
+    p_true: ForecastInput,
+    p_mkt: ForecastInput,
+) -> NDArray[np.float64]:
+    """Return optimal frictionless Kelly expected log-wealth growth rate ``Delta_G`` (nats).
+
+    Explicitly computes the optimal Kelly bankroll fraction on the favorable side:
+    - YES side (``p_true > p_mkt``): ``f* = (p_true - p_mkt) / (1 - p_mkt)``,
+      ``p_win = p_true``, ``price_side = p_mkt``.
+    - NO side (``p_true < p_mkt``): ``f* = (p_mkt - p_true) / p_mkt``,
+      ``p_win = 1 - p_true``, ``price_side = 1 - p_mkt``.
+
+    Evaluates ``Delta_G = p_win * ln(1 - f* + f* / price_side) + (1 - p_win) * ln(1 - f*)``,
+    which is algebraically identical to ``D_KL(p_true || p_mkt)``.
+    """
+    p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
+    out = np.zeros_like(p_true_arr, dtype=np.float64)
+
+    # YES side: p_true > p_mkt
+    yes_inf = (p_true_arr > p_mkt_arr) & (p_mkt_arr == 0.0)
+    if bool(np.any(yes_inf)):
+        out[yes_inf] = np.inf
+
+    yes_ok = (p_true_arr > p_mkt_arr) & (p_mkt_arr > 0.0)
+    if bool(np.any(yes_ok)):
+        pt = p_true_arr[yes_ok]
+        pm = p_mkt_arr[yes_ok]
+        f_star = (pt - pm) / (1.0 - pm)
+        win_mult = 1.0 - f_star + f_star / pm
+        growth = pt * np.log(win_mult)
+        lose_mask = pt < 1.0
+        if bool(np.any(lose_mask)):
+            growth[lose_mask] += (1.0 - pt[lose_mask]) * np.log1p(-f_star[lose_mask])
+        out[yes_ok] = growth
+
+    # NO side: p_true < p_mkt
+    no_inf = (p_true_arr < p_mkt_arr) & (p_mkt_arr == 1.0)
+    if bool(np.any(no_inf)):
+        out[no_inf] = np.inf
+
+    no_ok = (p_true_arr < p_mkt_arr) & (p_mkt_arr < 1.0)
+    if bool(np.any(no_ok)):
+        pt = p_true_arr[no_ok]
+        pm = p_mkt_arr[no_ok]
+        f_star = (pm - pt) / pm
+        p_win = 1.0 - pt
+        price_side = 1.0 - pm
+        win_mult = 1.0 - f_star + f_star / price_side
+        growth = p_win * np.log(win_mult)
+        lose_mask = p_win < 1.0
+        if bool(np.any(lose_mask)):
+            growth[lose_mask] += (1.0 - p_win[lose_mask]) * np.log1p(-f_star[lose_mask])
+        out[no_ok] = growth
+
+    return np.asarray(np.maximum(0.0, out), dtype=np.float64)
+
+
+def kl_kelly_bridge(
+    p_true: ForecastInput,
+    p_mkt: ForecastInput,
+    *,
+    eps: float | None = None,
+) -> KLKellyBridgeResult:
+    """Evaluate the cross-entropy, entropy, KL-divergence, and frictionless Kelly bridge.
+
+    When ``eps is not None``, clips ``p_mkt`` into ``[eps, 1.0 - eps]`` consistently
+    across cross-entropy, KL-divergence, and Kelly growth rate.
+    """
+    p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
+    if eps is not None:
+        eps_f = _validate_eps(eps)
+        p_mkt_eff = np.clip(p_mkt_arr, eps_f, 1.0 - eps_f)
+    else:
+        p_mkt_eff = p_mkt_arr
+
+    entropy = binary_entropy(p_true_arr)
+    cross_entropy = _bernoulli_cross_entropy_arr(p_true_arr, p_mkt_eff)
+    kl_vals = kl_divergence_bernoulli(p_true_arr, p_mkt_eff, eps=None)
+    kelly_vals = frictionless_kelly_growth_rate(p_true_arr, p_mkt_eff)
+
+    gaps = np.zeros_like(kl_vals, dtype=np.float64)
+    not_both_inf = ~(np.isinf(kl_vals) & np.isinf(kelly_vals))
+    if bool(np.any(not_both_inf)):
+        gaps[not_both_inf] = np.abs(kelly_vals[not_both_inf] - kl_vals[not_both_inf])
+
+    return KLKellyBridgeResult(
+        mean_cross_entropy=float(np.mean(cross_entropy)),
+        mean_entropy=float(np.mean(entropy)),
+        mean_kl_divergence=float(np.mean(kl_vals)),
+        mean_kelly_growth_rate=float(np.mean(kelly_vals)),
+        max_abs_bridge_gap=float(np.max(gaps)),
     )

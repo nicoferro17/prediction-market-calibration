@@ -221,3 +221,19 @@ class MurphyDecomposition:
     n_obs: int
     n_non_empty_bins: int
     strategy: BinningStrategy
+
+
+@dataclass(frozen=True, slots=True)
+class KLKellyBridgeResult:
+    """Summary of the algebraic identity between Bernoulli KL-divergence and frictionless Kelly.
+
+    Under fair frictionless odds at market price ``p_mkt``, optimal Kelly sizing on
+    the favorable side produces expected log-wealth growth ``Delta_G_Kelly(p_true, p_mkt)``
+    equal to ``D_KL(p_true || p_mkt)`` in nats, and ``H(p_true, p_mkt) == H(p_true) + D_KL``.
+    """
+
+    mean_cross_entropy: float
+    mean_entropy: float
+    mean_kl_divergence: float
+    mean_kelly_growth_rate: float
+    max_abs_bridge_gap: float
