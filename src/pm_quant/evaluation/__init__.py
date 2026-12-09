@@ -1,1 +1,77 @@
-"""Calibration and forecast evaluation metrics."""
+"""Probabilistic calibration scoring rules, diagnostics, and cluster-bootstrap inference."""
+
+from pm_quant.evaluation.bootstrap import (
+    cluster_bootstrap_diff,
+    cluster_bootstrap_metric,
+    evaluate_calibration,
+    resolve_cluster_ids,
+)
+from pm_quant.evaluation.calibration import (
+    expected_calibration_error,
+    reliability_curve,
+    spiegelhalter_z_test,
+)
+from pm_quant.evaluation.scoring import (
+    DEFAULT_LOG_LOSS_EPS,
+    binary_entropy,
+    brier_score,
+    brier_score_per_obs,
+    brier_skill_score,
+    frictionless_kelly_growth_rate,
+    kl_divergence_bernoulli,
+    kl_kelly_bridge,
+    log_loss,
+    log_loss_per_obs,
+    murphy_decomposition,
+)
+from pm_quant.evaluation.types import (
+    BinningStrategy,
+    BootstrapCI,
+    CalibrationSummary,
+    ClusterIdInput,
+    ForecastInput,
+    KLKellyBridgeResult,
+    MetricFn,
+    MurphyDecomposition,
+    ReliabilityBin,
+    ReliabilityCurve,
+    ReliabilityStrategy,
+    SpiegelhalterResult,
+    validate_binary_forecasts,
+    validate_probabilities,
+)
+
+__all__ = [
+    "DEFAULT_LOG_LOSS_EPS",
+    "BinningStrategy",
+    "BootstrapCI",
+    "CalibrationSummary",
+    "ClusterIdInput",
+    "ForecastInput",
+    "KLKellyBridgeResult",
+    "MetricFn",
+    "MurphyDecomposition",
+    "ReliabilityBin",
+    "ReliabilityCurve",
+    "ReliabilityStrategy",
+    "SpiegelhalterResult",
+    "binary_entropy",
+    "brier_score",
+    "brier_score_per_obs",
+    "brier_skill_score",
+    "cluster_bootstrap_diff",
+    "cluster_bootstrap_metric",
+    "evaluate_calibration",
+    "expected_calibration_error",
+    "frictionless_kelly_growth_rate",
+    "kl_divergence_bernoulli",
+    "kl_kelly_bridge",
+    "log_loss",
+    "log_loss_per_obs",
+    "murphy_decomposition",
+    "reliability_curve",
+    "resolve_cluster_ids",
+    "spiegelhalter_z_test",
+    "validate_binary_forecasts",
+    "validate_probabilities",
+]

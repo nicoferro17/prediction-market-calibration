@@ -7,12 +7,13 @@
 - Week 4 Block 1: Implemented strict input validation (`evaluation/types.py`, Polars `Decimal(12,6)`/`UInt8` -> `float64`), shared `_assign_bins()`, `MurphyDecomposition`, Brier Score, BSS, and exact Murphy decomposition with explicit WBR (`evaluation/scoring.py`) + 39 offline tests (`tests/evaluation/test_brier_murphy.py`; `304` total passing).
 - Week 4 Block 2: Extended `evaluation/scoring.py` & `types.py` with natural-log Log-Loss (`DEFAULT_LOG_LOSS_EPS=1e-15`, symmetric clipping), `binary_entropy`, `kl_divergence_bernoulli`, `frictionless_kelly_growth_rate`, and `kl_kelly_bridge` (`KLKellyBridgeResult`) + 16 offline tests (`tests/evaluation/test_log_loss_kl_bridge.py`; `320` total passing).
 - Week 4 Block 3: Implemented `evaluation/calibration.py` (`reliability_curve` reusing `_assign_bins()`, `expected_calibration_error`, `spiegelhalter_z_test` with degenerate `Var_0 <= 1e-30` guard) & `ReliabilityBin`/`ReliabilityCurve`/`SpiegelhalterResult` in `types.py` + 14 offline tests (`tests/evaluation/test_calibration.py`; `334` total passing).
+- Week 4 Block 4: Implemented event-level cluster-bootstrap (`evaluation/bootstrap.py`: `resolve_cluster_ids`, `cluster_bootstrap_metric`, `cluster_bootstrap_diff`, `evaluate_calibration`), `BootstrapCI`/`CalibrationSummary` in `types.py`, and full public exports in `evaluation/__init__.py` + 11 offline invariance tests (`tests/evaluation/test_bootstrap.py`; `345` total passing).
 
 ## In Progress
 - None.
 
 ## Next Atomic Task
-- Week 4 Block 4: Implement `evaluation/bootstrap.py` (`resolve_cluster_ids`, `cluster_bootstrap_metric`, `cluster_bootstrap_diff`, `evaluate_calibration`) and export public API in `evaluation/__init__.py`.
+- Week 4 Block 5: Implement `evaluation/experiments.py` (26-column `experiments_log.csv` schema, `ExperimentRecord`, atomic CSV writer, anti-duplicate guard, `count_dsr_trials()`).
 
 ## Known Issues
 - None.

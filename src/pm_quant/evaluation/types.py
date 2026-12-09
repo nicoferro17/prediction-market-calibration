@@ -8,7 +8,7 @@ All validators accept Python sequences, NumPy 1D arrays, and Polars Series
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
@@ -18,6 +18,8 @@ import polars as pl
 from numpy.typing import NDArray
 
 ForecastInput = Sequence[int | float | Decimal | np.number[Any]] | NDArray[Any] | pl.Series
+ClusterIdInput = Sequence[str | None] | NDArray[Any] | pl.Series
+MetricFn = Callable[[NDArray[np.float64], NDArray[np.float64]], float]
 BinningStrategy = Literal["exact", "uniform", "quantile"]
 ReliabilityStrategy = Literal["uniform", "quantile"]
 
@@ -288,3 +290,36 @@ class SpiegelhalterResult:
     p_value: float
     is_degenerate: bool
     n_obs: int
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapCI:
+    """Cluster-bootstrap point estimate, standard error, and percentile confidence interval."""
+
+    estimate: float
+    bootstrap_mean: float
+    std_error: float
+    ci_low: float
+    ci_high: float
+    confidence_level: float
+    n_obs: int
+    n_clusters: int
+    n_resamples: int
+    seed: int
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationSummary:
+    """Unified calibration evaluation bundle with event-level cluster-bootstrap CIs."""
+
+    n_obs: int
+    n_clusters: int
+    brier: BootstrapCI
+    log_loss: BootstrapCI
+    ece_uniform: BootstrapCI
+    ece_quantile: BootstrapCI
+    murphy_uniform: MurphyDecomposition
+    murphy_exact: MurphyDecomposition
+    reliability_uniform: ReliabilityCurve
+    reliability_quantile: ReliabilityCurve
+    spiegelhalter: SpiegelhalterResult
