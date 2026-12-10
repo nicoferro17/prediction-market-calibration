@@ -60,8 +60,8 @@ class TestResolveClusterIds:
             "singleton:polymarket:m1",
             "singleton:polymarket:m2",
             "singleton:kalshi:m3",
-            "evt-1",
-            "evt-1",
+            "kalshi:evt-1",
+            "kalshi:evt-1",
         )
         assert len(set(resolved[:3])) == 3
 
@@ -70,17 +70,30 @@ class TestResolveClusterIds:
         assert two_none == ("singleton:unknown:mkt_a", "singleton:unknown:mkt_b")
         assert len(set(two_none)) == 2
 
+        # Without venues, non-empty event_ids remain unprefixed
+        unprefixed = resolve_cluster_ids([None, "evt-1", " evt-1 "])
+        assert unprefixed == ("singleton_row:0", "evt-1", "evt-1")
+
         # Fallback without market_ids -> singleton_row:{idx}
         row_fallback = resolve_cluster_ids([None, None])
         assert row_fallback == ("singleton_row:0", "singleton_row:1")
         assert len(set(row_fallback)) == 2
+
+    def test_cross_venue_identical_event_ids_remain_distinct_clusters(self) -> None:
+        resolved = resolve_cluster_ids(
+            ["100", "100", "100"],
+            market_ids=["m1", "m2", "m3"],
+            venues=["polymarket", "kalshi", None],
+        )
+        assert resolved == ("polymarket:100", "kalshi:100", "unknown:100")
+        assert len(set(resolved)) == 3
 
     def test_accepts_polars_series_with_nulls_and_numpy_object_arrays(self) -> None:
         ev = pl.Series("event_id", [None, "E1", None, "E1"], dtype=pl.String)
         mk = pl.Series("market_id", ["m1", "m2", "m3", "m4"], dtype=pl.String)
         vn = pl.Series("venue", ["kalshi", "kalshi", "kalshi", "kalshi"], dtype=pl.String)
         resolved = resolve_cluster_ids(ev, market_ids=mk, venues=vn)
-        assert resolved == ("singleton:kalshi:m1", "E1", "singleton:kalshi:m3", "E1")
+        assert resolved == ("singleton:kalshi:m1", "kalshi:E1", "singleton:kalshi:m3", "kalshi:E1")
         assert len(set(resolved)) == 3
 
         arr_nan = np.array([float("nan"), "E2", None], dtype=object)
@@ -139,6 +152,40 @@ class TestClusterBootstrapInvariances:
         assert abs(diff_orig.std_error - diff_perm.std_error) < 1e-12
         assert abs(diff_orig.ci_low - diff_perm.ci_low) < 1e-12
         assert abs(diff_orig.ci_high - diff_perm.ci_high) < 1e-12
+
+    def test_permutation_invariance_with_none_and_blank_cluster_ids(self) -> None:
+        y = np.array([0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+        p = np.array([0.12, 0.88, 0.35, 0.65, 0.52, 0.22, 0.77], dtype=np.float64)
+        p_ref = np.array([0.50, 0.50, 0.40, 0.60, 0.50, 0.30, 0.70], dtype=np.float64)
+        cids: list[str | None] = [None, "", "E1", "E1", "   ", None, "E2"]
+
+        perm = [5, 2, 0, 6, 4, 3, 1]
+        y_perm = y[perm]
+        p_perm = p[perm]
+        p_ref_perm = p_ref[perm]
+        cids_perm = [cids[i] for i in perm]
+
+        ci_orig = cluster_bootstrap_metric(y, p, cids, brier_score, n_resamples=250, seed=42)
+        ci_perm = cluster_bootstrap_metric(
+            y_perm, p_perm, cids_perm, brier_score, n_resamples=250, seed=42
+        )
+        assert ci_orig == ci_perm
+        assert ci_orig.n_clusters == 6
+
+        diff_orig = cluster_bootstrap_diff(y, p, p_ref, cids, brier_score, n_resamples=250, seed=42)
+        diff_perm = cluster_bootstrap_diff(
+            y_perm, p_perm, p_ref_perm, cids_perm, brier_score, n_resamples=250, seed=42
+        )
+        assert diff_orig == diff_perm
+
+        sum_orig = evaluate_calibration(y, p, cids, n_bins=5, n_resamples=150, seed=42)
+        sum_perm = evaluate_calibration(
+            y_perm, p_perm, cids_perm, n_bins=5, n_resamples=150, seed=42
+        )
+        assert sum_orig.brier == sum_perm.brier
+        assert sum_orig.log_loss == sum_perm.log_loss
+        assert sum_orig.ece_uniform == sum_perm.ece_uniform
+        assert sum_orig.ece_quantile == sum_perm.ece_quantile
 
     def test_intra_cluster_replication_invariance_vs_iid_underestimation(self) -> None:
         """Duplicating every row m=10x inside its cluster must leave clustered SE/CI identical,

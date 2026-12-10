@@ -31,7 +31,7 @@ from pm_quant.evaluation import (
     CalibrationSummary,
     ExperimentRecord,
     ReliabilityCurve,
-    append_experiment_record,
+    append_experiment_records,
     brier_skill_score,
     evaluate_calibration,
     experiment_record_from_summary,
@@ -237,7 +237,8 @@ def _render_reliability_table(curve: ReliabilityCurve) -> list[str]:
     ]
     last_idx = len(curve.bins) - 1
     for idx, b in enumerate(curve.bins):
-        right_bracket = "]" if idx == last_idx else ")"
+        is_closed_right = idx == last_idx if curve.strategy == "quantile" else b.upper_edge >= 1.0
+        right_bracket = "]" if is_closed_right else ")"
         interval = f"[{b.lower_edge:.3f}, {b.upper_edge:.3f}{right_bracket}"
         signed_gap = b.empirical_freq - b.mean_pred
         lines.append(
@@ -318,7 +319,7 @@ def render_baseline_report(
     lines.extend(
         [
             "",
-            "## Murphy Brier Decomposition (Uniform 10-Bin & Exact)",
+            f"## Murphy Brier Decomposition (Uniform {n_bins}-Bin & Exact)",
             "",
             murphy_header,
             "|:---|:---|---:|---:|---:|---:|---:|---:|",
@@ -518,8 +519,11 @@ def main(
         print("Dry run enabled: skipped writing experiments_log.csv and reliability report.")
         return 0
 
-    for ev in evaluations:
-        append_experiment_record(ev.record, log_path=args.log_path, allow_duplicate_id=False)
+    append_experiment_records(
+        [ev.record for ev in evaluations],
+        log_path=args.log_path,
+        allow_duplicate_id=False,
+    )
 
     report_md = render_baseline_report(
         evaluations,

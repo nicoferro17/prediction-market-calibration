@@ -31,13 +31,21 @@ from pm_quant.evaluation.types import (
 DEFAULT_LOG_LOSS_EPS: Final[float] = 1e-15
 
 
+_FLOAT64_EPS: Final[float] = float(np.finfo(np.float64).eps)
+
+
 def _validate_eps(eps: float) -> float:
-    """Validate Log-Loss/KL clipping epsilon strictly inside ``(0.0, 0.5)``."""
+    """Validate Log-Loss/KL clipping epsilon strictly inside ``[finfo(float64).eps, 0.5)``."""
     if isinstance(eps, bool) or not isinstance(eps, int | float):
         raise ValueError(f"eps must be a finite float in (0.0, 0.5), got {eps!r}")
     eps_f = float(eps)
     if not math.isfinite(eps_f) or eps_f <= 0.0 or eps_f >= 0.5:
         raise ValueError(f"eps must satisfy 0.0 < eps < 0.5, got {eps!r}")
+    if eps_f < _FLOAT64_EPS:
+        raise ValueError(
+            f"eps must be >= float64 machine epsilon ({_FLOAT64_EPS!r}) so 1.0 - eps < 1.0, "
+            f"got {eps!r}"
+        )
     return eps_f
 
 
@@ -222,28 +230,73 @@ def binary_entropy(p: ForecastInput) -> NDArray[np.float64]:
     return out
 
 
+def _clip_bernoulli_probs(
+    p_mkt: NDArray[np.float64],
+    eps: float | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return symmetric ``(p_yes, p_no)`` market probabilities with optional ``eps`` clipping.
+
+    Clipping ``p_mkt`` and ``1 - p_mkt`` symmetrically into ``[eps, 1 - eps]`` avoids
+    IEEE-754 cancellation asymmetry at ``p_mkt in {0, 1}`` (matching :func:`log_loss_per_obs`).
+    """
+    if eps is None:
+        return p_mkt, np.asarray(1.0 - p_mkt, dtype=np.float64)
+    eps_f = _validate_eps(eps)
+    p_yes = np.asarray(np.clip(p_mkt, eps_f, 1.0 - eps_f), dtype=np.float64)
+    p_no = np.asarray(np.clip(1.0 - p_mkt, eps_f, 1.0 - eps_f), dtype=np.float64)
+    return p_yes, p_no
+
+
 def _bernoulli_cross_entropy_arr(
     p_true: NDArray[np.float64],
-    p_mkt: NDArray[np.float64],
+    p_yes: NDArray[np.float64],
+    p_no: NDArray[np.float64],
 ) -> NDArray[np.float64]:
-    """Compute ``H(p_true, p_mkt) = -p_true ln(p_mkt) - (1-p_true) ln(1-p_mkt)`` safely."""
+    """Compute ``H(p_true, p_mkt) = -p_true ln(p_yes) - (1-p_true) ln(p_no)`` safely."""
     out = np.zeros_like(p_true, dtype=np.float64)
 
-    t1_inf = (p_true > 0.0) & (p_mkt == 0.0)
-    t1_ok = (p_true > 0.0) & (p_mkt > 0.0)
+    t1_inf = (p_true > 0.0) & (p_yes == 0.0)
+    t1_ok = (p_true > 0.0) & (p_yes > 0.0)
     if bool(np.any(t1_ok)):
-        out[t1_ok] -= p_true[t1_ok] * np.log(p_mkt[t1_ok])
+        out[t1_ok] -= p_true[t1_ok] * np.log(p_yes[t1_ok])
     if bool(np.any(t1_inf)):
         out[t1_inf] = np.inf
 
-    t2_inf = (p_true < 1.0) & (p_mkt == 1.0)
-    t2_ok = (p_true < 1.0) & (p_mkt < 1.0)
+    t2_inf = (p_true < 1.0) & (p_no == 0.0)
+    t2_ok = (p_true < 1.0) & (p_no > 0.0)
     if bool(np.any(t2_ok)):
-        out[t2_ok] -= (1.0 - p_true[t2_ok]) * np.log1p(-p_mkt[t2_ok])
+        out[t2_ok] -= (1.0 - p_true[t2_ok]) * np.log(p_no[t2_ok])
     if bool(np.any(t2_inf)):
         out[t2_inf] = np.inf
 
     return out
+
+
+def _kl_divergence_bernoulli_arr(
+    p_true: NDArray[np.float64],
+    p_yes: NDArray[np.float64],
+    p_no: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Compute Bernoulli KL-divergence ``D_KL(p_true || (p_yes, p_no))`` safely in nats."""
+    term1 = np.zeros_like(p_true, dtype=np.float64)
+    t1_inf = (p_true > 0.0) & (p_yes == 0.0)
+    t1_ok = (p_true > 0.0) & (p_yes > 0.0)
+    if bool(np.any(t1_ok)):
+        term1[t1_ok] = p_true[t1_ok] * np.log(p_true[t1_ok] / p_yes[t1_ok])
+    if bool(np.any(t1_inf)):
+        term1[t1_inf] = np.inf
+
+    term2 = np.zeros_like(p_true, dtype=np.float64)
+    t2_inf = (p_true < 1.0) & (p_no == 0.0)
+    t2_ok = (p_true < 1.0) & (p_no > 0.0)
+    if bool(np.any(t2_ok)):
+        q_true = 1.0 - p_true[t2_ok]
+        term2[t2_ok] = q_true * np.log(q_true / p_no[t2_ok])
+    if bool(np.any(t2_inf)):
+        term2[t2_inf] = np.inf
+
+    kl = term1 + term2
+    return np.asarray(np.maximum(0.0, kl), dtype=np.float64)
 
 
 def kl_divergence_bernoulli(
@@ -257,36 +310,60 @@ def kl_divergence_bernoulli(
     When ``eps is None``, applies the exact limit convention ``0 * ln(0 / q) = 0``,
     returning ``0.0`` whenever ``p_true == p_mkt`` (including at ``0`` and ``1``)
     and ``+inf`` when ``p_mkt in {0, 1}`` with ``p_true != p_mkt``, without NaNs
-    or IEEE-754 ``RuntimeWarning``. When ``eps is not None``, clips ``p_mkt`` to
-    ``[eps, 1.0 - eps]`` first.
+    or IEEE-754 ``RuntimeWarning``. When ``eps is not None``, clips ``p_mkt`` and
+    ``1 - p_mkt`` symmetrically into ``[eps, 1.0 - eps]`` to preserve YES/NO symmetry.
     """
     p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
-    if eps is not None:
-        eps_f = _validate_eps(eps)
-        p_mkt_eff = np.clip(p_mkt_arr, eps_f, 1.0 - eps_f)
-    else:
-        p_mkt_eff = p_mkt_arr
+    p_yes, p_no = _clip_bernoulli_probs(p_mkt_arr, eps)
+    return _kl_divergence_bernoulli_arr(p_true_arr, p_yes, p_no)
 
-    term1 = np.zeros_like(p_true_arr, dtype=np.float64)
-    t1_inf = (p_true_arr > 0.0) & (p_mkt_eff == 0.0)
-    t1_ok = (p_true_arr > 0.0) & (p_mkt_eff > 0.0)
-    if bool(np.any(t1_ok)):
-        term1[t1_ok] = p_true_arr[t1_ok] * np.log(p_true_arr[t1_ok] / p_mkt_eff[t1_ok])
-    if bool(np.any(t1_inf)):
-        term1[t1_inf] = np.inf
 
-    term2 = np.zeros_like(p_true_arr, dtype=np.float64)
-    t2_inf = (p_true_arr < 1.0) & (p_mkt_eff == 1.0)
-    t2_ok = (p_true_arr < 1.0) & (p_mkt_eff < 1.0)
-    if bool(np.any(t2_ok)):
-        q_true = 1.0 - p_true_arr[t2_ok]
-        q_mkt = 1.0 - p_mkt_eff[t2_ok]
-        term2[t2_ok] = q_true * np.log(q_true / q_mkt)
-    if bool(np.any(t2_inf)):
-        term2[t2_inf] = np.inf
+def _frictionless_kelly_growth_arr(
+    p_true: NDArray[np.float64],
+    p_yes: NDArray[np.float64],
+    p_no: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Compute frictionless Kelly log-wealth growth rate given symmetric ``(p_yes, p_no)``."""
+    out = np.zeros_like(p_true, dtype=np.float64)
 
-    kl = term1 + term2
-    return np.asarray(np.maximum(0.0, kl), dtype=np.float64)
+    # YES side: p_true > p_yes
+    yes_edge = p_true > p_yes
+    yes_inf = yes_edge & (p_yes == 0.0)
+    if bool(np.any(yes_inf)):
+        out[yes_inf] = np.inf
+
+    yes_ok = yes_edge & (p_yes > 0.0)
+    if bool(np.any(yes_ok)):
+        pt = p_true[yes_ok]
+        py = p_yes[yes_ok]
+        f_star = (pt - py) / (1.0 - py)
+        win_mult = 1.0 - f_star + f_star / py
+        growth = pt * np.log(win_mult)
+        lose_mask = pt < 1.0
+        if bool(np.any(lose_mask)):
+            growth[lose_mask] += (1.0 - pt[lose_mask]) * np.log1p(-f_star[lose_mask])
+        out[yes_ok] = growth
+
+    # NO side: (1 - p_true) > p_no (mutually exclusive with YES edge)
+    no_edge = (~yes_edge) & ((1.0 - p_true) > p_no)
+    no_inf = no_edge & (p_no == 0.0)
+    if bool(np.any(no_inf)):
+        out[no_inf] = np.inf
+
+    no_ok = no_edge & (p_no > 0.0)
+    if bool(np.any(no_ok)):
+        pt = p_true[no_ok]
+        pn = p_no[no_ok]
+        p_win = 1.0 - pt
+        f_star = (p_win - pn) / (1.0 - pn)
+        win_mult = 1.0 - f_star + f_star / pn
+        growth = p_win * np.log(win_mult)
+        lose_mask = p_win < 1.0
+        if bool(np.any(lose_mask)):
+            growth[lose_mask] += (1.0 - p_win[lose_mask]) * np.log1p(-f_star[lose_mask])
+        out[no_ok] = growth
+
+    return np.asarray(np.maximum(0.0, out), dtype=np.float64)
 
 
 def frictionless_kelly_growth_rate(
@@ -305,45 +382,8 @@ def frictionless_kelly_growth_rate(
     which is algebraically identical to ``D_KL(p_true || p_mkt)``.
     """
     p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
-    out = np.zeros_like(p_true_arr, dtype=np.float64)
-
-    # YES side: p_true > p_mkt
-    yes_inf = (p_true_arr > p_mkt_arr) & (p_mkt_arr == 0.0)
-    if bool(np.any(yes_inf)):
-        out[yes_inf] = np.inf
-
-    yes_ok = (p_true_arr > p_mkt_arr) & (p_mkt_arr > 0.0)
-    if bool(np.any(yes_ok)):
-        pt = p_true_arr[yes_ok]
-        pm = p_mkt_arr[yes_ok]
-        f_star = (pt - pm) / (1.0 - pm)
-        win_mult = 1.0 - f_star + f_star / pm
-        growth = pt * np.log(win_mult)
-        lose_mask = pt < 1.0
-        if bool(np.any(lose_mask)):
-            growth[lose_mask] += (1.0 - pt[lose_mask]) * np.log1p(-f_star[lose_mask])
-        out[yes_ok] = growth
-
-    # NO side: p_true < p_mkt
-    no_inf = (p_true_arr < p_mkt_arr) & (p_mkt_arr == 1.0)
-    if bool(np.any(no_inf)):
-        out[no_inf] = np.inf
-
-    no_ok = (p_true_arr < p_mkt_arr) & (p_mkt_arr < 1.0)
-    if bool(np.any(no_ok)):
-        pt = p_true_arr[no_ok]
-        pm = p_mkt_arr[no_ok]
-        f_star = (pm - pt) / pm
-        p_win = 1.0 - pt
-        price_side = 1.0 - pm
-        win_mult = 1.0 - f_star + f_star / price_side
-        growth = p_win * np.log(win_mult)
-        lose_mask = p_win < 1.0
-        if bool(np.any(lose_mask)):
-            growth[lose_mask] += (1.0 - p_win[lose_mask]) * np.log1p(-f_star[lose_mask])
-        out[no_ok] = growth
-
-    return np.asarray(np.maximum(0.0, out), dtype=np.float64)
+    p_yes, p_no = _clip_bernoulli_probs(p_mkt_arr, eps=None)
+    return _frictionless_kelly_growth_arr(p_true_arr, p_yes, p_no)
 
 
 def kl_kelly_bridge(
@@ -354,20 +394,17 @@ def kl_kelly_bridge(
 ) -> KLKellyBridgeResult:
     """Evaluate the cross-entropy, entropy, KL-divergence, and frictionless Kelly bridge.
 
-    When ``eps is not None``, clips ``p_mkt`` into ``[eps, 1.0 - eps]`` consistently
-    across cross-entropy, KL-divergence, and Kelly growth rate.
+    When ``eps is not None``, clips ``p_mkt`` and ``1 - p_mkt`` symmetrically into
+    ``[eps, 1.0 - eps]`` consistently across cross-entropy, KL-divergence, and
+    Kelly growth rate.
     """
     p_true_arr, p_mkt_arr = _validate_probability_pair(p_true, p_mkt)
-    if eps is not None:
-        eps_f = _validate_eps(eps)
-        p_mkt_eff = np.clip(p_mkt_arr, eps_f, 1.0 - eps_f)
-    else:
-        p_mkt_eff = p_mkt_arr
+    p_yes, p_no = _clip_bernoulli_probs(p_mkt_arr, eps)
 
     entropy = binary_entropy(p_true_arr)
-    cross_entropy = _bernoulli_cross_entropy_arr(p_true_arr, p_mkt_eff)
-    kl_vals = kl_divergence_bernoulli(p_true_arr, p_mkt_eff, eps=None)
-    kelly_vals = frictionless_kelly_growth_rate(p_true_arr, p_mkt_eff)
+    cross_entropy = _bernoulli_cross_entropy_arr(p_true_arr, p_yes, p_no)
+    kl_vals = _kl_divergence_bernoulli_arr(p_true_arr, p_yes, p_no)
+    kelly_vals = _frictionless_kelly_growth_arr(p_true_arr, p_yes, p_no)
 
     gaps = np.zeros_like(kl_vals, dtype=np.float64)
     not_both_inf = ~(np.isinf(kl_vals) & np.isinf(kelly_vals))

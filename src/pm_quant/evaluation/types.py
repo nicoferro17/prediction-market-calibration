@@ -71,7 +71,7 @@ def _to_float64_1d(values: Any, name: str) -> NDArray[np.float64]:
             raise ValueError(f"{name} must be numeric, not boolean ndarray")
         if values.dtype == object:
             arr = _sequence_to_float64(values.tolist(), name)
-        elif np.issubdtype(values.dtype, np.number):
+        elif np.issubdtype(values.dtype, np.floating) or np.issubdtype(values.dtype, np.integer):
             arr = np.asarray(values, dtype=np.float64)
         else:
             raise ValueError(f"{name} has unsupported numpy dtype {values.dtype!r}")
@@ -173,7 +173,7 @@ def _assign_bins(
         raise ValueError(f"n_bins must be an integer >= 1, got {n_bins!r}")
 
     if strategy == "uniform":
-        edges = np.linspace(0.0, 1.0, n_bins + 1, dtype=np.float64)
+        edges = np.arange(n_bins + 1, dtype=np.float64) / float(n_bins)
         # Right-open intervals [e_k, e_{k+1}) for k < B-1; closed [e_{B-1}, 1.0] for the last bin.
         raw_ids = np.searchsorted(edges[1:-1], p, side="right")
         raw_lowers = edges[:-1]

@@ -184,7 +184,7 @@ class TestEvaluateBaselineCLI:
         assert "## Kalshi — Reliability Curves" in report_text
         assert "### Uniform Binning" in report_text
         assert "### Quantile Binning" in report_text
-        assert "## Murphy Brier Decomposition" in report_text
+        assert "## Murphy Brier Decomposition (Uniform 5-Bin & Exact)" in report_text
 
         # Re-running against the same log must fail due to duplicate experiment_id protection
         with pytest.raises(ValueError, match="Duplicate experiment_id"):
@@ -265,3 +265,57 @@ class TestEvaluateBaselineCLI:
 
         with pytest.raises(ValueError, match="Forbidden anti-leakage column"):
             _MODULE.evaluate_venue_baseline("polymarket", bad_parquet, n_bins=5, n_resamples=20)
+
+    def test_render_reliability_table_right_open_bracket_when_top_uniform_bin_empty(self) -> None:
+        from pm_quant.evaluation import reliability_curve
+
+        # All prices strictly below 0.80 -> top populated uniform bin is [0.700, 0.800), right-open
+        y = [0, 1, 0, 1]
+        p = [0.15, 0.45, 0.72, 0.78]
+        curve_u = reliability_curve(y, p, n_bins=10, strategy="uniform")
+        table_u = "\n".join(_MODULE._render_reliability_table(curve_u))
+        assert "`[0.700, 0.800)`" in table_u
+        assert "`[0.700, 0.800]`" not in table_u
+
+        # Quantile curve closes its final bin on the right because it includes max(p)
+        curve_q = reliability_curve(y, p, n_bins=4, strategy="quantile")
+        table_q = "\n".join(_MODULE._render_reliability_table(curve_q))
+        assert "0.780]`" in table_q
+
+    def test_partial_duplicate_rolls_back_atomically_across_venues(self, tmp_path: Path) -> None:
+        from pm_quant.evaluation import append_experiment_record
+
+        data_dir = tmp_path / "historical"
+        _write_synthetic_venue_parquet(
+            data_dir / "polymarket_v1.parquet", venue="polymarket", n_markets=20, seed=41
+        )
+        kalshi_pq = _write_synthetic_venue_parquet(
+            data_dir / "kalshi_v1.parquet", venue="kalshi", n_markets=20, seed=42
+        )
+        log_path = tmp_path / "experiments_log.csv"
+        report_path = tmp_path / "report.md"
+
+        # Pre-seed ONLY Kalshi so Polymarket would succeed individually while Kalshi collides
+        kalshi_eval = _MODULE.evaluate_venue_baseline("kalshi", kalshi_pq, n_bins=5, n_resamples=50)
+        append_experiment_record(kalshi_eval.record, log_path=log_path)
+
+        with pytest.raises(ValueError, match="Duplicate experiment_id"):
+            _MODULE.main(
+                [
+                    "--data-dir",
+                    str(data_dir),
+                    "--log-path",
+                    str(log_path),
+                    "--report-path",
+                    str(report_path),
+                    "--n-bins",
+                    "5",
+                    "--n-resamples",
+                    "50",
+                ]
+            )
+
+        # Log must remain strictly untouched (only the pre-seeded Kalshi row; no partial Polymarket)
+        frame = load_experiments_log(log_path)
+        assert frame["experiment_id"].to_list() == ["baseline_market_mid_kalshi_v1"]
+        assert not report_path.exists()

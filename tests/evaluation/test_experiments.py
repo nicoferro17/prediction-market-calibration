@@ -19,6 +19,7 @@ from pm_quant.evaluation import (
     ExperimentStage,
     ExperimentVenue,
     append_experiment_record,
+    append_experiment_records,
     canonicalize_params_json,
     count_dsr_trials,
     evaluate_calibration,
@@ -185,7 +186,7 @@ class TestExperimentsLogIOAndDSRCount:
         assert frame["sharpe_oos"].to_list()[0] is None
         assert frame["sharpe_oos"].to_list()[1] == pytest.approx(1.42, abs=1e-12)
         assert frame["spiegelhalter_z"].to_list()[1] is None
-        assert frame["notes"].to_list()[0] == 'raw p_mkt, "quoted" note'
+        assert frame["notes"].to_list() == ['raw p_mkt, "quoted" note', ""]
         assert json.loads(frame["params_json"].to_list()[1]) == {"kelly_frac": 0.25, "n_bins": 10}
 
         # Ensure tests never dirty repo root experiments_log.csv
@@ -203,6 +204,26 @@ class TestExperimentsLogIOAndDSRCount:
         # Explicit opt-in allows appending duplicate ID
         append_experiment_record(rec, log_path, allow_duplicate_id=True)
         assert load_experiments_log(log_path).height == 2
+
+    def test_append_experiment_records_atomic_rollback_on_duplicate(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "experiments_log.csv"
+        rec_existing = _sample_record(experiment_id="existing_id", stage="baseline", venue="kalshi")
+        rec_new = _sample_record(experiment_id="fresh_id", stage="baseline", venue="polymarket")
+        append_experiment_record(rec_existing, log_path)
+
+        # Duplicate against existing log on 2nd element -> neither record is appended
+        with pytest.raises(ValueError, match="Duplicate experiment_id"):
+            append_experiment_records([rec_new, rec_existing], log_path, allow_duplicate_id=False)
+        assert load_experiments_log(log_path)["experiment_id"].to_list() == ["existing_id"]
+
+        # Duplicate within incoming batch -> file remains untouched
+        with pytest.raises(ValueError, match="Duplicate experiment_id"):
+            append_experiment_records([rec_new, rec_new], log_path, allow_duplicate_id=False)
+        assert load_experiments_log(log_path)["experiment_id"].to_list() == ["existing_id"]
+
+        # Empty batch rejected
+        with pytest.raises(ValueError, match="non-empty"):
+            append_experiment_records([], log_path)
 
     def test_schema_drift_and_corrupted_header_rejected(self, tmp_path: Path) -> None:
         bad_header = tmp_path / "drift.csv"
@@ -275,8 +296,23 @@ class TestExperimentsLogIOAndDSRCount:
         )
         assert rec.n_obs == 40
         assert rec.n_clusters == 20
-        assert rec.spiegelhalter_z is not None
-        assert rec.spiegelhalter_p is not None
+        assert rec.brier_score == pytest.approx(summary.brier.estimate, abs=1e-15)
+        assert rec.brier_ci_low == pytest.approx(summary.brier.ci_low, abs=1e-15)
+        assert rec.brier_ci_high == pytest.approx(summary.brier.ci_high, abs=1e-15)
+        assert rec.murphy_reliability == pytest.approx(
+            summary.murphy_uniform.reliability, abs=1e-15
+        )
+        assert rec.murphy_resolution == pytest.approx(summary.murphy_uniform.resolution, abs=1e-15)
+        assert rec.murphy_uncertainty == pytest.approx(
+            summary.murphy_uniform.uncertainty, abs=1e-15
+        )
+        assert rec.log_loss == pytest.approx(summary.log_loss.estimate, abs=1e-15)
+        assert rec.log_loss_ci_low == pytest.approx(summary.log_loss.ci_low, abs=1e-15)
+        assert rec.log_loss_ci_high == pytest.approx(summary.log_loss.ci_high, abs=1e-15)
+        assert rec.ece_uniform == pytest.approx(summary.ece_uniform.estimate, abs=1e-15)
+        assert rec.ece_quantile == pytest.approx(summary.ece_quantile.estimate, abs=1e-15)
+        assert rec.spiegelhalter_z == pytest.approx(summary.spiegelhalter.z_stat, abs=1e-15)
+        assert rec.spiegelhalter_p == pytest.approx(summary.spiegelhalter.p_value, abs=1e-15)
         assert len(rec.git_sha) >= 4
 
         # Degenerate Spiegelhalter (p == 0.5 everywhere) -> z & p become None cleanly

@@ -16,7 +16,7 @@ import math
 import os
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -403,23 +403,27 @@ def _validate_csv_header(fieldnames: list[str] | None, path: Path) -> None:
         )
 
 
-def append_experiment_record(
-    record: ExperimentRecord,
+def append_experiment_records(
+    records: Sequence[ExperimentRecord],
     log_path: Path = Path("experiments_log.csv"),
     *,
     allow_duplicate_id: bool = False,
 ) -> Path:
-    """Atomically append ``record`` to ``log_path`` with strict schema and duplicate-ID guards.
+    """Atomically append one or more ``records`` to ``log_path`` in a single file replacement.
 
     Creates ``log_path`` with the canonical 26-column header if it does not exist.
     When ``log_path`` already exists, verifies exact header parity (raising
     ``ValueError`` on schema drift) and rejects duplicate ``experiment_id`` values
-    unless ``allow_duplicate_id=True`` (protecting DSR trial count ``N`` from
-    accidental re-runs). Writes atomically via ``tempfile.mkstemp`` in the target
-    directory followed by ``os.replace``.
+    (both against existing rows and within ``records``) unless
+    ``allow_duplicate_id=True`` before writing anything. Writes atomically via
+    ``tempfile.mkstemp`` in the target directory followed by ``os.replace``.
     """
+    if not records:
+        raise ValueError("records must be non-empty")
+
     target = Path(log_path)
     existing_rows: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
 
     if target.exists():
         if not target.is_file():
@@ -430,7 +434,6 @@ def append_experiment_record(
                 list(reader.fieldnames) if reader.fieldnames is not None else None,
                 target,
             )
-            seen_ids: set[str] = set()
             for row_num, raw_row in enumerate(reader, start=2):
                 if None in raw_row or any(val is None for val in raw_row.values()):
                     raise ValueError(
@@ -439,16 +442,20 @@ def append_experiment_record(
                 clean_row = {col: raw_row[col] for col in EXPERIMENTS_LOG_COLUMNS}
                 seen_ids.add(clean_row["experiment_id"])
                 existing_rows.append(clean_row)
-
-            if not allow_duplicate_id and record.experiment_id in seen_ids:
-                raise ValueError(
-                    f"Duplicate experiment_id {record.experiment_id!r} already exists in {target}; "
-                    "pass allow_duplicate_id=True only if intentionally logging a repeated ID"
-                )
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
 
-    all_rows = [*existing_rows, record.to_csv_row()]
+    new_rows: list[dict[str, str]] = []
+    for record in records:
+        if not allow_duplicate_id and record.experiment_id in seen_ids:
+            raise ValueError(
+                f"Duplicate experiment_id {record.experiment_id!r} already exists in {target}; "
+                "pass allow_duplicate_id=True only if intentionally logging a repeated ID"
+            )
+        seen_ids.add(record.experiment_id)
+        new_rows.append(record.to_csv_row())
+
+    all_rows = [*existing_rows, *new_rows]
 
     fd, tmp_name = tempfile.mkstemp(
         dir=target.parent,
@@ -476,6 +483,23 @@ def append_experiment_record(
     return target
 
 
+def append_experiment_record(
+    record: ExperimentRecord,
+    log_path: Path = Path("experiments_log.csv"),
+    *,
+    allow_duplicate_id: bool = False,
+) -> Path:
+    """Atomically append ``record`` to ``log_path`` with strict schema and duplicate-ID guards.
+
+    Delegates to :func:`append_experiment_records` for single-record atomic appends.
+    """
+    return append_experiment_records(
+        (record,),
+        log_path=log_path,
+        allow_duplicate_id=allow_duplicate_id,
+    )
+
+
 def load_experiments_log(log_path: Path = Path("experiments_log.csv")) -> pl.DataFrame:
     """Validate the 26-column header and load ``experiments_log.csv`` into a typed Polars frame."""
     target = Path(log_path)
@@ -489,7 +513,8 @@ def load_experiments_log(log_path: Path = Path("experiments_log.csv")) -> pl.Dat
         header = next(reader, None)
     _validate_csv_header(header, target)
 
-    return pl.read_csv(target, schema=EXPERIMENTS_LOG_POLARS_SCHEMA)
+    frame = pl.read_csv(target, schema=EXPERIMENTS_LOG_POLARS_SCHEMA)
+    return frame.with_columns(pl.col("notes").fill_null(""))
 
 
 def count_dsr_trials(

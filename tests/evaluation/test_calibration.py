@@ -107,6 +107,33 @@ class TestReliabilityCurveAndCalibrationErrors:
         assert len(curve_const.bins) == 1
         assert curve_const.bins[0].weight == pytest.approx(1.0, abs=1e-15)
 
+    def test_uniform_exact_decimal_boundaries_match_grid_for_10_and_20_bins(self) -> None:
+        # Regression test: np.linspace(0, 1, 11) previously mis-binned 0.3, 0.6, and 0.7
+        # into the preceding bin due to float64 rounding (0.30000000000000004 > 0.3).
+        p_10 = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], dtype=np.float64)
+        y_10 = np.array([0, 0, 1, 0, 1, 1, 0, 1, 1], dtype=np.float64)
+        curve_10 = reliability_curve(y_10, p_10, n_bins=10, strategy="uniform")
+        assert len(curve_10.bins) == 9
+        for k, b in enumerate(curve_10.bins, start=1):
+            assert b.count == 1
+            assert b.lower_edge == pytest.approx(k / 10.0, abs=1e-15)
+            assert b.upper_edge == pytest.approx((k + 1) / 10.0, abs=1e-15)
+            assert b.mean_pred == pytest.approx(k / 10.0, abs=1e-15)
+
+        murphy_10 = murphy_decomposition(y_10, p_10, n_bins=10, strategy="uniform")
+        assert murphy_10.n_non_empty_bins == 9
+        assert abs(murphy_10.within_bin_residual) < 1e-15
+
+        # Also verify 20-bin decimal edges (0.15, 0.30, 0.35, 0.60, 0.70, 0.85, 0.95)
+        p_20 = np.array([0.15, 0.30, 0.35, 0.60, 0.70, 0.85, 0.95], dtype=np.float64)
+        y_20 = np.array([0, 0, 1, 1, 1, 1, 1], dtype=np.float64)
+        curve_20 = reliability_curve(y_20, p_20, n_bins=20, strategy="uniform")
+        assert len(curve_20.bins) == 7
+        for expected_p, b in zip(p_20, curve_20.bins, strict=True):
+            assert b.count == 1
+            assert b.lower_edge == pytest.approx(float(expected_p), abs=1e-15)
+            assert b.mean_pred == pytest.approx(float(expected_p), abs=1e-15)
+
     def test_invalid_strategy_and_inputs_raise_value_error(self) -> None:
         with pytest.raises(ValueError, match="strategy"):
             reliability_curve([0, 1], [0.2, 0.8], strategy="exact")  # type: ignore[arg-type]

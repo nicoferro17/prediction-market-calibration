@@ -78,12 +78,16 @@ class TestLogLossLimitsAndStability:
         assert loss_eps_large == pytest.approx(-math.log(1e-6), abs=1e-12)
         assert loss_eps_small == pytest.approx(-math.log(1e-15), abs=1e-12)
 
-    @pytest.mark.parametrize("bad_eps", [0.0, -1e-6, 0.5, 0.9, float("nan"), float("inf"), True])
+    @pytest.mark.parametrize(
+        "bad_eps", [0.0, -1e-6, 1e-17, 1e-16, 0.5, 0.9, float("nan"), float("inf"), True]
+    )
     def test_invalid_eps_raises_value_error(self, bad_eps: float) -> None:
         with pytest.raises(ValueError, match="eps"):
             log_loss([0, 1], [0.2, 0.8], eps=bad_eps)
         with pytest.raises(ValueError, match="eps"):
             kl_divergence_bernoulli([0.2, 0.8], [0.3, 0.7], eps=bad_eps)
+        with pytest.raises(ValueError, match="eps"):
+            kl_kelly_bridge([0.2, 0.8], [0.3, 0.7], eps=bad_eps)
 
 
 class TestEntropyKLDivergenceAndKellyBridge:
@@ -199,6 +203,34 @@ class TestEntropyKLDivergenceAndKellyBridge:
         assert bridge_inf.max_abs_bridge_gap == 0.0
         assert math.isfinite(bridge_clipped.mean_kl_divergence)
         assert bridge_clipped.max_abs_bridge_gap < 1e-12
+
+    def test_clipped_kl_and_bridge_preserve_exact_yes_no_symmetry_at_default_eps(self) -> None:
+        # Regression test: clipping only p_mkt and evaluating 1 - p_mkt_eff broke YES/NO symmetry
+        # at default eps=1e-15 by ~8e-4 nats due to IEEE-754 cancellation near 1.0.
+        eps = DEFAULT_LOG_LOSS_EPS
+        p_true = np.array([0.0, 0.5, 0.2, 0.4, 0.0], dtype=np.float64)
+        p_mkt = np.array([1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            kl_fwd = kl_divergence_bernoulli(p_true, p_mkt, eps=eps)
+            kl_rev = kl_divergence_bernoulli(1.0 - p_true, 1.0 - p_mkt, eps=eps)
+            br_fwd = kl_kelly_bridge(p_true, p_mkt, eps=eps)
+            br_rev = kl_kelly_bridge(1.0 - p_true, 1.0 - p_mkt, eps=eps)
+
+        assert np.all(np.isfinite(kl_fwd))
+        assert np.all(np.isfinite(kl_rev))
+        np.testing.assert_allclose(kl_fwd, kl_rev, rtol=0.0, atol=1e-12)
+        assert br_fwd.max_abs_bridge_gap < 1e-12
+        assert br_rev.max_abs_bridge_gap < 1e-12
+        assert br_fwd.mean_kl_divergence == pytest.approx(br_rev.mean_kl_divergence, abs=1e-12)
+        assert br_fwd.mean_kelly_growth_rate == pytest.approx(
+            br_rev.mean_kelly_growth_rate, abs=1e-12
+        )
+        assert br_fwd.mean_cross_entropy == pytest.approx(br_rev.mean_cross_entropy, abs=1e-12)
+        assert br_fwd.mean_cross_entropy == pytest.approx(
+            br_fwd.mean_entropy + br_fwd.mean_kl_divergence, abs=1e-12
+        )
 
     def test_monte_carlo_expected_log_loss_reduction_matches_kl_and_kelly(self) -> None:
         rng = np.random.default_rng(202612)

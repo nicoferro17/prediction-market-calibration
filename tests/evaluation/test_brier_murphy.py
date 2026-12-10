@@ -83,6 +83,7 @@ class TestInputValidation:
             (np.array([[0, 1]]), np.array([[0.5, 0.5]]), "1-dimensional"),
             (pl.Series(["0", "1"]), pl.Series([0.5, 0.5]), "unsupported Polars dtype"),
             (np.array(["a", "b"]), np.array([0.5, 0.5]), "unsupported numpy dtype"),
+            ([0, 1], np.array([0.2 + 1j, 0.8 - 1j]), "unsupported numpy dtype"),
             ([0, "1"], [0.5, 0.5], "unsupported element type"),
         ],
     )

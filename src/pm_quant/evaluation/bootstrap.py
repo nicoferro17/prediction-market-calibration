@@ -83,8 +83,10 @@ def resolve_cluster_ids(
 ) -> tuple[str, ...]:
     """Normalize event IDs into non-empty cluster keys without collapsing ``None`` entries.
 
-    Each non-empty ``event_id`` is whitespace-stripped and preserved. Any row with
-    ``event_id`` equal to ``None`` or blank is assigned a unique singleton key:
+    Each non-empty ``event_id`` is whitespace-stripped and preserved (or scoped as
+    ``f"{venue}:{event_id}"`` when ``venues`` is provided so matching IDs across
+    different venues never merge on combined datasets). Any row with ``event_id``
+    equal to ``None`` or blank is assigned a unique singleton key:
     ``f"singleton:{venue}:{market_id}"`` when ``market_ids`` is supplied (with
     ``venue`` defaulting to ``"unknown"`` if ``venues`` is omitted or missing),
     or ``f"singleton_row:{idx}"`` when ``market_ids`` is unavailable.
@@ -112,14 +114,14 @@ def resolve_cluster_ids(
 
     resolved: list[str] = []
     for idx, ev in enumerate(norm_events):
+        venue_key = norm_venues[idx] if norm_venues is not None else None
+        venue_part = venue_key if venue_key is not None else "unknown"
         if ev is not None:
-            resolved.append(ev)
+            resolved.append(f"{venue_part}:{ev}" if norm_venues is not None else ev)
             continue
 
         market_key = norm_markets[idx] if norm_markets is not None else None
         if market_key is not None:
-            venue_key = norm_venues[idx] if norm_venues is not None else None
-            venue_part = venue_key if venue_key is not None else "unknown"
             resolved.append(f"singleton:{venue_part}:{market_key}")
         else:
             resolved.append(f"singleton_row:{idx}")
@@ -194,11 +196,10 @@ def cluster_bootstrap_metric(
 ) -> BootstrapCI:
     """Estimate a calibration metric and cluster-bootstrap CI grouped by ``cluster_ids``.
 
-    Unique clusters are ordered lexicographically and observations within each
-    cluster are ordered canonically by ``(p_i, y_i)``, guaranteeing complete
-    invariance to input row permutations for any fixed ``seed``. Any ``None`` or
-    blank cluster IDs are safely promoted to unique singleton clusters via
-    :func:`resolve_cluster_ids`.
+    Named clusters are ordered lexicographically with within-cluster observations
+    ordered canonically by ``(p_i, y_i)``; any ``None`` or blank cluster IDs are
+    promoted to unique singleton clusters ordered canonically by ``(p_i, y_i)``,
+    guaranteeing complete invariance to input row permutations for any fixed ``seed``.
     """
     conf = _validate_bootstrap_params(
         n_resamples=n_resamples,
@@ -206,19 +207,21 @@ def cluster_bootstrap_metric(
         seed=seed,
     )
     y_arr, p_arr = validate_binary_forecasts(y, p)
-    resolved_ids = resolve_cluster_ids(cluster_ids)
+    norm_ids = _to_optional_str_list(cluster_ids, "cluster_ids")
     n_obs = int(y_arr.shape[0])
-    if len(resolved_ids) != n_obs:
-        raise ValueError(
-            f"cluster_ids length ({len(resolved_ids)}) must match y/p length ({n_obs})"
-        )
+    if len(norm_ids) != n_obs:
+        raise ValueError(f"cluster_ids length ({len(norm_ids)}) must match y/p length ({n_obs})")
 
     grouped: dict[str, list[int]] = {}
-    for idx, cid in enumerate(resolved_ids):
-        grouped.setdefault(cid, []).append(idx)
+    anon_indices: list[int] = []
+    for idx, cid in enumerate(norm_ids):
+        if cid is None:
+            anon_indices.append(idx)
+        else:
+            grouped.setdefault(cid, []).append(idx)
 
     sorted_cluster_keys = sorted(grouped.keys())
-    n_clusters = len(sorted_cluster_keys)
+    n_clusters = len(sorted_cluster_keys) + len(anon_indices)
     if n_clusters < 2:
         raise ValueError(f"Cluster bootstrap requires at least 2 unique clusters, got {n_clusters}")
 
@@ -234,6 +237,12 @@ def cluster_bootstrap_metric(
             pg = pg[order]
         cluster_y.append(np.ascontiguousarray(yg, dtype=np.float64))
         cluster_p.append(np.ascontiguousarray(pg, dtype=np.float64))
+
+    if anon_indices:
+        anon_indices.sort(key=lambda i: (float(p_arr[i]), float(y_arr[i])))
+        for idx in anon_indices:
+            cluster_y.append(np.array([y_arr[idx]], dtype=np.float64))
+            cluster_p.append(np.array([p_arr[idx]], dtype=np.float64))
 
     y_canonical = np.concatenate(cluster_y)
     p_canonical = np.concatenate(cluster_p)
@@ -289,19 +298,21 @@ def cluster_bootstrap_diff(
     )
     y_arr, p_model_arr = validate_binary_forecasts(y, p_model)
     _, p_ref_arr = validate_binary_forecasts(y_arr, p_ref)
-    resolved_ids = resolve_cluster_ids(cluster_ids)
+    norm_ids = _to_optional_str_list(cluster_ids, "cluster_ids")
     n_obs = int(y_arr.shape[0])
-    if len(resolved_ids) != n_obs:
-        raise ValueError(
-            f"cluster_ids length ({len(resolved_ids)}) must match y/p length ({n_obs})"
-        )
+    if len(norm_ids) != n_obs:
+        raise ValueError(f"cluster_ids length ({len(norm_ids)}) must match y/p length ({n_obs})")
 
     grouped: dict[str, list[int]] = {}
-    for idx, cid in enumerate(resolved_ids):
-        grouped.setdefault(cid, []).append(idx)
+    anon_indices: list[int] = []
+    for idx, cid in enumerate(norm_ids):
+        if cid is None:
+            anon_indices.append(idx)
+        else:
+            grouped.setdefault(cid, []).append(idx)
 
     sorted_cluster_keys = sorted(grouped.keys())
-    n_clusters = len(sorted_cluster_keys)
+    n_clusters = len(sorted_cluster_keys) + len(anon_indices)
     if n_clusters < 2:
         raise ValueError(f"Cluster bootstrap requires at least 2 unique clusters, got {n_clusters}")
 
@@ -321,6 +332,15 @@ def cluster_bootstrap_diff(
         cluster_y.append(np.ascontiguousarray(yg, dtype=np.float64))
         cluster_pm.append(np.ascontiguousarray(pmg, dtype=np.float64))
         cluster_pr.append(np.ascontiguousarray(prg, dtype=np.float64))
+
+    if anon_indices:
+        anon_indices.sort(
+            key=lambda i: (float(p_model_arr[i]), float(p_ref_arr[i]), float(y_arr[i]))
+        )
+        for idx in anon_indices:
+            cluster_y.append(np.array([y_arr[idx]], dtype=np.float64))
+            cluster_pm.append(np.array([p_model_arr[idx]], dtype=np.float64))
+            cluster_pr.append(np.array([p_ref_arr[idx]], dtype=np.float64))
 
     y_canonical = np.concatenate(cluster_y)
     pm_canonical = np.concatenate(cluster_pm)
@@ -379,12 +399,10 @@ def evaluate_calibration(
     z-test in a single deterministic pass.
     """
     y_arr, p_arr = validate_binary_forecasts(y, p)
-    resolved_ids = resolve_cluster_ids(cluster_ids)
+    norm_ids = _to_optional_str_list(cluster_ids, "cluster_ids")
     n_obs = int(y_arr.shape[0])
-    if len(resolved_ids) != n_obs:
-        raise ValueError(
-            f"cluster_ids length ({len(resolved_ids)}) must match y/p length ({n_obs})"
-        )
+    if len(norm_ids) != n_obs:
+        raise ValueError(f"cluster_ids length ({len(norm_ids)}) must match y/p length ({n_obs})")
 
     murphy_uniform = murphy_decomposition(y_arr, p_arr, n_bins=n_bins, strategy="uniform")
     murphy_exact = murphy_decomposition(y_arr, p_arr, strategy="exact")
@@ -395,7 +413,7 @@ def evaluate_calibration(
     brier_ci = cluster_bootstrap_metric(
         y_arr,
         p_arr,
-        resolved_ids,
+        norm_ids,
         brier_score,
         n_resamples=n_resamples,
         confidence_level=confidence_level,
@@ -404,7 +422,7 @@ def evaluate_calibration(
     log_loss_ci = cluster_bootstrap_metric(
         y_arr,
         p_arr,
-        resolved_ids,
+        norm_ids,
         lambda yb, pb: log_loss(yb, pb, eps=eps),
         n_resamples=n_resamples,
         confidence_level=confidence_level,
@@ -413,7 +431,7 @@ def evaluate_calibration(
     ece_uniform_ci = cluster_bootstrap_metric(
         y_arr,
         p_arr,
-        resolved_ids,
+        norm_ids,
         lambda yb, pb: expected_calibration_error(yb, pb, n_bins=n_bins, strategy="uniform"),
         n_resamples=n_resamples,
         confidence_level=confidence_level,
@@ -422,7 +440,7 @@ def evaluate_calibration(
     ece_quantile_ci = cluster_bootstrap_metric(
         y_arr,
         p_arr,
-        resolved_ids,
+        norm_ids,
         lambda yb, pb: expected_calibration_error(yb, pb, n_bins=n_bins, strategy="quantile"),
         n_resamples=n_resamples,
         confidence_level=confidence_level,
