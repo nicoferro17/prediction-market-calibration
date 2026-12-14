@@ -171,7 +171,53 @@ def test_validate_venue_eda_frame_enforces_hard_invariants(tmp_path: Path) -> No
         validate_venue_eda_frame(bad_y, "kalshi")
 
 
-def test_assign_venue_volume_tertiles_rejects_multi_venue_frame() -> None:
+def test_validate_venue_eda_frame_rejects_non_utc_nan_inf_and_tau_mismatch(tmp_path: Path) -> None:
+    records = [_make_record(venue="kalshi", market_id="k_1", tau_hours=48.0)]
+    parquet_path = _write_venue_parquet(tmp_path, "kalshi", records)
+    base_df = pl.read_parquet(parquet_path)
+
+    # Naive timestamp (time_zone=None)
+    naive_df = base_df.with_columns(pl.col("snapshot_ts_utc").dt.replace_time_zone(None))
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        validate_venue_eda_frame(naive_df, "kalshi")
+
+    # Non-UTC timezone
+    ny_df = base_df.with_columns(pl.col("end_time_utc").dt.replace_time_zone("America/New_York"))
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        validate_venue_eda_frame(ny_df, "kalshi")
+
+    # NaN / +Inf in tau_days and vol_usd_le_t
+    nan_tau = base_df.with_columns(pl.lit(float("nan")).alias("tau_days"))
+    with pytest.raises(ValueError, match="non-finite tau_days"):
+        validate_venue_eda_frame(nan_tau, "kalshi")
+
+    inf_vol = base_df.with_columns(pl.lit(float("inf")).alias("vol_usd_le_t"))
+    with pytest.raises(ValueError, match="non-finite vol_usd_le_t"):
+        validate_venue_eda_frame(inf_vol, "kalshi")
+
+    nan_p = base_df.with_columns(pl.lit(float("nan")).alias("p_mkt"))
+    with pytest.raises(ValueError, match="non-finite p_mkt"):
+        validate_venue_eda_frame(nan_p, "kalshi")
+
+    # Inconsistent tau_days vs (end_time_utc - snapshot_ts_utc)
+    bad_tau = base_df.with_columns(pl.lit(Decimal("5.000000")).alias("tau_days"))
+    with pytest.raises(ValueError, match="tau_days inconsistent"):
+        validate_venue_eda_frame(bad_tau, "kalshi")
+
+    # Null is_yes_no rejected in both validate and enrich
+    null_yn = base_df.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_yes_no"))
+    with pytest.raises(ValueError, match="is_yes_no"):
+        validate_venue_eda_frame(null_yn, "kalshi")
+    with pytest.raises(ValueError, match="is_yes_no"):
+        enrich_venue_eda_frame(null_yn)
+
+    # Missing downstream required column
+    no_trunc = base_df.drop("trades_truncated")
+    with pytest.raises(ValueError, match="trades_truncated"):
+        validate_venue_eda_frame(no_trunc, "kalshi")
+
+
+def test_assign_venue_volume_tertiles_rejects_multi_venue_and_non_finite() -> None:
     mixed = pl.DataFrame(
         {
             "venue": ["polymarket", "kalshi", "polymarket"],
@@ -180,6 +226,15 @@ def test_assign_venue_volume_tertiles_rejects_multi_venue_frame() -> None:
     )
     with pytest.raises(ValueError, match="strictly 1 venue"):
         assign_venue_volume_tertiles(mixed)
+
+    non_finite = pl.DataFrame(
+        {
+            "venue": ["polymarket", "polymarket"],
+            "vol_usd_le_t": [1500.0, float("nan")],
+        }
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        assign_venue_volume_tertiles(non_finite)
 
 
 def test_assign_venue_volume_tertiles_single_venue() -> None:

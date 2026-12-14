@@ -323,3 +323,57 @@ def test_plot_eda_generates_four_valid_pngs_offline(tmp_path: Path) -> None:
         raw = png_path.read_bytes()
         assert len(raw) > 1000, f"PNG {filename} too small ({len(raw)} bytes)"
         assert raw[:8] == PNG_MAGIC, f"Invalid PNG magic bytes in {filename}"
+
+
+def test_plot_eda_is_byte_deterministic_and_inherits_metrics_bootstrap_params(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Two runs produce identical PNG bytes and inherit seed/n_resamples from metrics JSON."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _write_synthetic_venue(data_dir, "polymarket", seed=101)
+    _write_synthetic_venue(data_dir, "kalshi", seed=202)
+
+    metrics_path = _write_minimal_metrics_json(tmp_path / "metrics.json")
+    payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+    payload["parameters"] = {"seed": 7, "n_resamples": 120}
+    metrics_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    out_a = tmp_path / "run_a"
+    out_b = tmp_path / "run_b"
+    _MODULE.generate_all_eda_figures(
+        data_dir=data_dir,
+        metrics_json=metrics_path,
+        out_dir=out_a,
+    )
+    _MODULE.generate_all_eda_figures(
+        data_dir=data_dir,
+        metrics_json=metrics_path,
+        out_dir=out_b,
+    )
+
+    for filename in _MODULE.EXPECTED_FIGURES:
+        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes()
+
+    # Figure 1 legend explicitly clarifies i.i.d. binomial CI
+    fig1_src = Path(_SCRIPT_PATH).read_text(encoding="utf-8")
+    assert "95% i.i.d. binom. CI" in fig1_src
+
+    # Verify metrics parameters propagate to plot_fig04_tail_asymmetry_yes_no
+    captured: dict[str, int] = {}
+    orig_fig4 = _MODULE.plot_fig04_tail_asymmetry_yes_no
+
+    def _spy_fig4(*args: Any, **kwargs: Any) -> Any:
+        captured["seed"] = kwargs["seed"]
+        captured["n_resamples"] = kwargs["n_resamples"]
+        return orig_fig4(*args, **kwargs)
+
+    monkeypatch.setattr(_MODULE, "plot_fig04_tail_asymmetry_yes_no", _spy_fig4)
+    _MODULE.generate_all_eda_figures(
+        data_dir=data_dir,
+        metrics_json=metrics_path,
+        out_dir=tmp_path / "run_spy",
+    )
+
+    assert captured == {"seed": 7, "n_resamples": 120}

@@ -26,6 +26,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from research.eda_common import (  # noqa: E402
     SMALL_CATEGORY_LABEL,
+    SMALL_CATEGORY_MIN_N,
     TAU_BUCKET_COLLAPSED_ORDER,
     VENUES,
     VOLUME_TIER_ORDER,
@@ -171,6 +172,12 @@ def _fmt_pct(val: Any, digits: int = 1) -> str:
     return f"{float(val):.{digits}f}%"
 
 
+def _fmt_share_pct(val: Any, digits: int = 1) -> str:
+    if val is None:
+        return "—"
+    return f"{100.0 * float(val):.{digits}f}%"
+
+
 def _fmt_ratio_pct(num: float, denom: float, digits: int = 1) -> str:
     if denom == 0.0:
         return "0.0%"
@@ -244,25 +251,35 @@ def _fmt_p_expr(label: str, val: Any, *, spaced: bool = False) -> str:
     return f"{label} = {p:.4f}" if spaced else f"{label}={p:.4f}"
 
 
-def _fmt_glm_alpha(stratum: Mapping[str, Any]) -> str:
+def _valid_glm(stratum: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return converged GLM payload with finite alpha/beta, else ``None``."""
     glm = stratum.get("logit_flb")
     if not isinstance(glm, Mapping):
+        return None
+    if glm.get("alpha") is None or glm.get("beta") is None:
+        return None
+    return glm
+
+
+def _fmt_glm_alpha(stratum: Mapping[str, Any]) -> str:
+    glm = _valid_glm(stratum)
+    if glm is None:
         return "—"
     alpha_s = _fmt_float(glm.get("alpha"), signed=True)
     return f"{alpha_s} ({_fmt_p_expr('p', glm.get('p_alpha_eq_0'))})"
 
 
 def _fmt_glm_beta(stratum: Mapping[str, Any]) -> str:
-    glm = stratum.get("logit_flb")
-    if not isinstance(glm, Mapping):
+    glm = _valid_glm(stratum)
+    if glm is None:
         return "—"
     beta_s = _fmt_float(glm.get("beta"))
     return f"{beta_s} ({_fmt_p_expr('p₁', glm.get('p_beta_eq_1'))})"
 
 
 def _fmt_glm_beta_inline(stratum: Mapping[str, Any]) -> str:
-    glm = stratum.get("logit_flb")
-    if not isinstance(glm, Mapping):
+    glm = _valid_glm(stratum)
+    if glm is None:
         return "`β = —` (suppressed)"
     beta_s = _fmt_float(glm.get("beta"))
     p_s = _fmt_p_expr("p₁", glm.get("p_beta_eq_1"), spaced=True)
@@ -270,8 +287,8 @@ def _fmt_glm_beta_inline(stratum: Mapping[str, Any]) -> str:
 
 
 def _fmt_glm_alpha_inline(stratum: Mapping[str, Any]) -> str:
-    glm = stratum.get("logit_flb")
-    if not isinstance(glm, Mapping):
+    glm = _valid_glm(stratum)
+    if glm is None:
         return "`α = —` (suppressed)"
     alpha_s = _fmt_float(glm.get("alpha"), signed=True)
     p_s = _fmt_p_expr("p₀", glm.get("p_alpha_eq_0"), spaced=True)
@@ -401,11 +418,20 @@ def _render_section_1(
     poly_politics = poly_a["coverage"]["canonical_category"]["politics"]
     poly_sports = poly_a["coverage"]["canonical_category"]["sports"]
     poly_other_coll = poly_a["coverage"]["canonical_category_collapsed"][SMALL_CATEGORY_LABEL]
-    poly_insuff_cats = [
-        k
-        for k, v in sorted(poly_a["coverage"]["canonical_category"].items())
-        if v["power"]["status"] == "insufficient"
-    ]
+    poly_pooled_entry = poly_m["by_category"].get(SMALL_CATEGORY_LABEL)
+    raw_pooled_cats = (
+        poly_pooled_entry.get("pooled_categories")
+        if isinstance(poly_pooled_entry, Mapping)
+        else None
+    )
+    if isinstance(raw_pooled_cats, list):
+        poly_collapsed_cats = sorted(str(cat) for cat in raw_pooled_cats)
+    else:
+        poly_collapsed_cats = [
+            k
+            for k, v in sorted(poly_a["coverage"]["canonical_category"].items())
+            if int(v["n_obs"]) < SMALL_CATEGORY_MIN_N
+        ]
 
     poly_trunc_pct = float(poly_a["overall"]["truncated_pct"])
     poly_trunc_n = int(poly_m["by_volume_tier"]["sensitivity_excluding_truncated"]["n_excluded"])
@@ -425,6 +451,10 @@ def _render_section_1(
     kal_td = kal_m["tail_driver_check"]
     kal_td_ov = kal_td["overall"]
     kal_td_drv = kal_td["primary_driver_summary"]
+    kal_td_drv_share = (
+        kal_td_drv.get("signed_bias_share") if isinstance(kal_td_drv, Mapping) else None
+    )
+    kal_td_drv_g = int(kal_td_drv["G"]) if isinstance(kal_td_drv, Mapping) else 0
 
     lines: list[str] = [
         "# Week 5 Empirical Calibration & Favorite-Longshot Bias (FLB) EDA",
@@ -488,9 +518,8 @@ def _render_section_1(
             f"(`N={int(kal_td_ov['N'])}`, `G={int(kal_td_ov['G'])}`, "
             f"`ō - p̄ = {_fmt_float(kal_td_ov['signed_bias'], signed=True)}`, 95% CI "
             f"`{_fmt_ci_bounds(kal_td_ov['signed_bias_ci95'], signed=True)}`), where "
-            f"`{kal_td['primary_driver']}` accounts for "
-            f"`{_fmt_pct(100.0 * float(kal_td_drv['signed_bias_share']))}` of the negative bias "
-            f"despite comprising only `G={int(kal_td_drv['G'])}` event clusters."
+            f"`{kal_td['primary_driver']}` accounts for `{_fmt_share_pct(kal_td_drv_share)}` "
+            f"of the negative bias despite comprising only `G={kal_td_drv_g}` event clusters."
         ),
         "",
         "### Dataset Perimeter & Integrity Audit (`historical_v1`)",
@@ -570,8 +599,9 @@ def _render_section_1(
                 f"`{_fmt_ratio_pct(float(poly_politics['n_obs']), float(poly_n))}`, "
                 f"`G={int(poly_politics['n_clusters'])}`), with `sports` "
                 f"(`N={int(poly_sports['n_obs'])}`, `G={int(poly_sports['n_clusters'])}`) as the "
-                f"only other powered raw category and `{len(poly_insuff_cats)}` sparse categories "
-                f"(`{', '.join(poly_insuff_cats)}`) collapsed into `{SMALL_CATEGORY_LABEL}` "
+                f"only other powered raw category and `{len(poly_collapsed_cats)}` sparse "
+                f"categories (`{', '.join(poly_collapsed_cats)}`) collapsed into "
+                f"`{SMALL_CATEGORY_LABEL}` "
                 f"(`N={int(poly_other_coll['n_obs'])}`, `G={int(poly_other_coll['n_clusters'])}`)."
             ),
             (
@@ -1130,10 +1160,10 @@ def _render_section_3(
                 f"| {int(cat_val['N'])} "
                 f"| {int(cat_val['G'])} "
                 f"| {_fmt_power_badge(str(cat_val['power_status']))} "
-                f"| {_fmt_pct(100.0 * float(cat_val['tail_weight']))} "
+                f"| {_fmt_share_pct(cat_val.get('tail_weight'))} "
                 f"| {_fmt_bias_cell(cat_val)} "
-                f"| {_fmt_float(cat_val['signed_bias_contribution'], signed=True)} "
-                f"| {_fmt_pct(100.0 * float(cat_val['signed_bias_share']))} |"
+                f"| {_fmt_float(cat_val.get('signed_bias_contribution'), signed=True)} "
+                f"| {_fmt_share_pct(cat_val.get('signed_bias_share'))} |"
             )
 
     kal_td = kal_m["tail_driver_check"]
@@ -1161,14 +1191,14 @@ def _render_section_3(
                 f"pronounced negative bias in `{kal_td['interval']}` (`N={int(kal_td_ov['N'])}`, "
                 f"`G={int(kal_td_ov['G'])}`, `ō - p̄ = {_fmt_bias_cell(kal_td_ov)}`, "
                 f"Spiegelhalter {_fmt_spieg_inline(kal_td_ov)}). `economics` contributes "
-                f"`{_fmt_pct(100.0 * float(kal_td_econ['signed_bias_share']))}` of this gap "
+                f"`{_fmt_share_pct(kal_td_econ.get('signed_bias_share'))}` of this gap "
                 f"(`N={int(kal_td_econ['N'])}`, `G={int(kal_td_econ['G'])}`, "
                 f"`{kal_td_econ['power_status']}`, "
                 f"`ō - p̄ = {_fmt_float(kal_td_econ['signed_bias'], signed=True)}`), followed by "
-                f"`sports` (`{_fmt_pct(100.0 * float(kal_td_sprt['signed_bias_share']))}`, "
+                f"`sports` (`{_fmt_share_pct(kal_td_sprt.get('signed_bias_share'))}`, "
                 f"`N={int(kal_td_sprt['N'])}`, `G={int(kal_td_sprt['G'])}`, "
                 f"`ō - p̄ = {_fmt_float(kal_td_sprt['signed_bias'], signed=True)}`) and `weather` "
-                f"(`{_fmt_pct(100.0 * float(kal_td_wthr['signed_bias_share']))}`, "
+                f"(`{_fmt_share_pct(kal_td_wthr.get('signed_bias_share'))}`, "
                 f"`N={int(kal_td_wthr['N'])}`, `{kal_td_wthr['power_status']}`). Polymarket "
                 f"shows no corresponding anomaly in `{poly_m['tail_driver_check']['interval']}` "
                 f"(`N={int(poly_td_ov['N'])}`, `ō - p̄ = {_fmt_bias_cell(poly_td_ov)}`)."
@@ -1208,15 +1238,22 @@ def _render_section_3(
     ]
     lines.extend(_render_stratum_table(kal_tau_rows))
 
-    poly_short_med = [
-        poly_m["by_tau_bucket"][b]
+    poly_short_med_glms = [
+        glm
         for b in ("<1d", "1-3d", "3-7d", "7-30d")
         if b in poly_m["by_tau_bucket"]
-        and isinstance(poly_m["by_tau_bucket"][b].get("logit_flb"), Mapping)
+        and (glm := _valid_glm(poly_m["by_tau_bucket"][b])) is not None
     ]
-    poly_sm_min_beta = min(float(s["logit_flb"]["beta"]) for s in poly_short_med)
-    poly_sm_max_beta = max(float(s["logit_flb"]["beta"]) for s in poly_short_med)
-    poly_sm_min_p1 = min(float(s["logit_flb"]["p_beta_eq_1"]) for s in poly_short_med)
+    poly_sm_min_beta = (
+        min(float(g["beta"]) for g in poly_short_med_glms) if poly_short_med_glms else None
+    )
+    poly_sm_max_beta = (
+        max(float(g["beta"]) for g in poly_short_med_glms) if poly_short_med_glms else None
+    )
+    poly_sm_p1s = [
+        float(g["p_beta_eq_1"]) for g in poly_short_med_glms if g.get("p_beta_eq_1") is not None
+    ]
+    poly_sm_min_p1 = min(poly_sm_p1s) if poly_sm_p1s else None
 
     poly_t_gt30 = poly_m["by_tau_bucket"][">30d"]
     kal_t_lt1 = kal_m["by_tau_bucket"]["<1d"]
@@ -1290,8 +1327,18 @@ def _render_section_4(
     kal_conf = audit_venues["kalshi"]["confounding"]
     test_counts = _count_hypothesis_tests(metrics_venues)
 
-    kal_max_abs_rho = max(abs(float(kal_conf["spearman"][k]["rho"])) for k, _ in SPEARMAN_PAIRS)
-    kal_min_p = min(float(kal_conf["spearman"][k]["p_value"]) for k, _ in SPEARMAN_PAIRS)
+    kal_abs_rhos = [
+        abs(float(kal_conf["spearman"][k]["rho"]))
+        for k, _ in SPEARMAN_PAIRS
+        if kal_conf["spearman"][k].get("rho") is not None
+    ]
+    kal_pvals = [
+        float(kal_conf["spearman"][k]["p_value"])
+        for k, _ in SPEARMAN_PAIRS
+        if kal_conf["spearman"][k].get("p_value") is not None
+    ]
+    kal_max_abs_rho = max(kal_abs_rhos) if kal_abs_rhos else None
+    kal_min_p = min(kal_pvals) if kal_pvals else None
 
     kal_cv = kal_conf["crosstab_category_x_vol_tier"]
     kal_ct = kal_conf["crosstab_category_x_tau_bucket_collapsed"]
@@ -1353,8 +1400,9 @@ def _render_section_4(
                 f"`{_fmt_p_expr('p', p_vp['p_value'], spaced=True)}`; `tau` vs. `|p - 0.5|`: "
                 f"`ρ = {_fmt_float(p_tp['rho'], signed=True)}`, "
                 f"`{_fmt_p_expr('p', p_tp['p_value'], spaced=True)}`). Higher-volume snapshots "
-                "occur closer to resolution and closer to `0.50` (more uncertain contests), while "
-                "lower-volume and longer-horizon snapshots contain more extreme prices."
+                "occur closer to resolution and closer to `0.50` (lower-volume snapshots carry "
+                "more extreme prices), while longer-horizon snapshots also sit closer to `0.50` "
+                "(shorter-horizon snapshots carry more extreme prices as resolution approaches)."
             ),
             (
                 f"- **Kalshi**: Continuous rank correlations are weak "
@@ -1510,8 +1558,10 @@ def _render_section_5(
             "at the calibrated null `μ_β ~ Normal(1.0, 0.35)` with category dispersion "
             "`σ_β ~ HalfNormal(0.30)`. This weakly informative prior shrinks noisy strata toward "
             f"perfect calibration (`β = 1`) while remaining wide enough to accommodate both "
-            f"Polymarket's `β > 1` (venue `{_fmt_float(poly_ov['logit_flb']['beta'])}`) and "
-            f"Kalshi's `β < 1` (venue `{_fmt_float(kal_ov['logit_flb']['beta'])}`)."
+            f"Polymarket's `β > 1` (venue "
+            f"`{_fmt_float((_valid_glm(poly_ov) or {}).get('beta'))}`) and "
+            f"Kalshi's `β < 1` (venue "
+            f"`{_fmt_float((_valid_glm(kal_ov) or {}).get('beta'))}`)."
         ),
         (
             "   - **`γ_c · log(1 + τ)` (horizon effect)**: Center `μ_γ ~ Normal(0, 0.15)` and "

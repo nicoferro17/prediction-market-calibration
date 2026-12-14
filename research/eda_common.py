@@ -22,6 +22,7 @@ import polars as pl
 from pm_quant.evaluation import resolve_cluster_ids
 from pm_quant.ingest.backfill_guards import (
     TAU_BUCKET_ORDER,
+    TAU_CONSISTENCY_TOLERANCE,
     assert_no_leakage_columns,
     classify_tau_bucket,
 )
@@ -50,11 +51,14 @@ PILLAR1_EXCLUDED_COLUMNS: Final[tuple[str, ...]] = ("hist_yes_bid", "hist_yes_as
 VOLUME_TIER_ORDER: Final[tuple[VolumeTier, ...]] = ("low_vol", "mid_vol", "high_vol")
 TAU_BUCKET_COLLAPSED_ORDER: Final[tuple[str, ...]] = ("<1d", "1-3d", "3-7d", ">=7d")
 SMALL_CATEGORY_LABEL: Final[str] = "other_categories"
+SMALL_CATEGORY_MIN_N: Final[int] = 15
 
 _MIN_BUFFER_SECONDS: Final[int] = DEFAULT_PRE_RESOLUTION_BUFFER_HOURS * 3600
 _MIN_VOL_FLOAT: Final[float] = float(DEFAULT_MIN_VOL_USD)
 _MIN_PRICE_FLOAT: Final[float] = float(DEFAULT_MIN_PRICE)
 _MAX_PRICE_FLOAT: Final[float] = float(DEFAULT_MAX_PRICE)
+_TAU_TOLERANCE_FLOAT: Final[float] = float(TAU_CONSISTENCY_TOLERANCE)
+_MICROSECONDS_PER_DAY_FLOAT: Final[float] = 86_400_000_000.0
 
 _KALSHI_SPORTS_TICKERS: Final[frozenset[str]] = frozenset(
     {
@@ -195,11 +199,15 @@ def validate_venue_eda_frame(frame: pl.DataFrame, venue: Venue) -> pl.DataFrame:
     required_cols = (
         "venue",
         "market_id",
+        "event_id",
+        "category",
+        "is_yes_no",
         "snapshot_ts_utc",
         "end_time_utc",
         "tau_days",
         "p_mkt",
         "vol_usd_le_t",
+        "trades_truncated",
         "outcome_y",
     )
     missing_cols = [col for col in required_cols if col not in frame.columns]
@@ -217,6 +225,7 @@ def validate_venue_eda_frame(frame: pl.DataFrame, venue: Venue) -> pl.DataFrame:
         )
 
     for col in (
+        "is_yes_no",
         "snapshot_ts_utc",
         "end_time_utc",
         "tau_days",
@@ -228,22 +237,43 @@ def validate_venue_eda_frame(frame: pl.DataFrame, venue: Venue) -> pl.DataFrame:
         if null_count > 0:
             raise ValueError(f"Column {col!r} contains {null_count} null value(s) in {venue!r}")
 
+    for ts_col in ("snapshot_ts_utc", "end_time_utc"):
+        dtype = frame.schema[ts_col]
+        if not isinstance(dtype, pl.Datetime) or dtype.time_zone != "UTC":
+            raise ValueError(
+                f"Column {ts_col!r} must be timezone-aware UTC Datetime, got {dtype!r} in {venue!r}"
+            )
+
     tau_f = frame["tau_days"].cast(pl.Float64)
+    if bool((~tau_f.is_finite()).any()):
+        raise ValueError(f"Found non-finite tau_days (NaN/Inf) in {venue!r}")
     if bool((tau_f <= 0.0).any()):
         raise ValueError(f"Found non-positive tau_days in {venue!r}")
 
-    buffer_seconds = (frame["end_time_utc"] - frame["snapshot_ts_utc"]).dt.total_seconds()
+    delta_dur = frame["end_time_utc"] - frame["snapshot_ts_utc"]
+    buffer_seconds = delta_dur.dt.total_seconds()
     if bool((buffer_seconds < _MIN_BUFFER_SECONDS).any()):
         raise ValueError(
             f"Found snapshot_ts_utc violating >= {DEFAULT_PRE_RESOLUTION_BUFFER_HOURS}h "
             f"pre-resolution buffer in {venue!r}"
         )
 
+    expected_tau = delta_dur.dt.total_microseconds().cast(pl.Float64) / _MICROSECONDS_PER_DAY_FLOAT
+    if bool(((tau_f - expected_tau).abs() > _TAU_TOLERANCE_FLOAT).any()):
+        raise ValueError(
+            f"Found tau_days inconsistent with (end_time_utc - snapshot_ts_utc) "
+            f"(tolerance {TAU_CONSISTENCY_TOLERANCE}d) in {venue!r}"
+        )
+
     vol_f = frame["vol_usd_le_t"].cast(pl.Float64)
+    if bool((~vol_f.is_finite()).any()):
+        raise ValueError(f"Found non-finite vol_usd_le_t (NaN/Inf) in {venue!r}")
     if bool((vol_f < _MIN_VOL_FLOAT).any()):
         raise ValueError(f"Found vol_usd_le_t < {DEFAULT_MIN_VOL_USD} USD in {venue!r}")
 
     p_f = frame["p_mkt"].cast(pl.Float64)
+    if bool((~p_f.is_finite()).any()):
+        raise ValueError(f"Found non-finite p_mkt (NaN/Inf) in {venue!r}")
     if bool(((p_f < _MIN_PRICE_FLOAT) | (p_f > _MAX_PRICE_FLOAT)).any()):
         raise ValueError(
             f"Found p_mkt outside [{DEFAULT_MIN_PRICE}, {DEFAULT_MAX_PRICE}] in {venue!r}"
@@ -323,7 +353,10 @@ def map_canonical_category(
     raise ValueError(f"Unsupported venue {venue!r}; expected one of {VENUES}")
 
 
-def collapse_small_categories(series: pl.Series, min_n: int = 15) -> pl.Series:
+def collapse_small_categories(
+    series: pl.Series,
+    min_n: int = SMALL_CATEGORY_MIN_N,
+) -> pl.Series:
     """Collapse categories with fewer than ``min_n`` rows into ``'other_categories'``."""
     if isinstance(min_n, bool) or min_n < 1:
         raise ValueError(f"min_n must be an integer >= 1, got {min_n!r}")
@@ -383,8 +416,8 @@ def assign_venue_volume_tertiles(df: pl.DataFrame) -> pl.DataFrame:
         )
 
     vol = df["vol_usd_le_t"].cast(pl.Float64)
-    if vol.null_count() > 0:
-        raise ValueError("vol_usd_le_t must not contain null values")
+    if vol.null_count() > 0 or bool((~vol.is_finite()).any()):
+        raise ValueError("vol_usd_le_t must not contain null or non-finite values")
 
     q1_raw = vol.quantile(1.0 / 3.0, interpolation="linear")
     q2_raw = vol.quantile(2.0 / 3.0, interpolation="linear")
@@ -421,7 +454,7 @@ def _to_decimal_tau(value: Decimal | float | int) -> Decimal:
 def enrich_venue_eda_frame(
     df: pl.DataFrame,
     *,
-    min_category_n: int = 15,
+    min_category_n: int = SMALL_CATEGORY_MIN_N,
 ) -> pl.DataFrame:
     """Attach categories, contract structure, volume tertiles, tau buckets, and clusters."""
     if df.height == 0:
@@ -438,6 +471,8 @@ def enrich_venue_eda_frame(
     categories = df["category"].to_list()
     fee_types = df["fee_type"].to_list() if "fee_type" in df.columns else [None] * df.height
     is_yes_nos = df["is_yes_no"].to_list()
+    if any(yn is None for yn in is_yes_nos):
+        raise ValueError("Column 'is_yes_no' must not contain null values")
     neg_risks = df["neg_risk"].to_list() if "neg_risk" in df.columns else [None] * df.height
     tau_values = df["tau_days"].to_list()
 

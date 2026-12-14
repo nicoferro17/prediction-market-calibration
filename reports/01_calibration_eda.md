@@ -256,7 +256,7 @@ Univariate stratified diagnostics (Section 3) cannot be interpreted causally bec
 | `vol_usd_le_t` vs. `|p_mkt - 0.5|` | 320 | -0.1732 (p=0.0019) | 350 | -0.0210 (p=0.6955) |
 | `tau_days` vs. `|p_mkt - 0.5|` | 320 | -0.1367 (p=0.0144) | 350 | +0.0807 (p=0.1317) |
 
-- **Polymarket**: All three pairwise rank correlations are negative and nominally significant (`vol` vs. `tau`: `ρ = -0.1875`, `p = 0.0007`; `vol` vs. `|p - 0.5|`: `ρ = -0.1732`, `p = 0.0019`; `tau` vs. `|p - 0.5|`: `ρ = -0.1367`, `p = 0.0144`). Higher-volume snapshots occur closer to resolution and closer to `0.50` (more uncertain contests), while lower-volume and longer-horizon snapshots contain more extreme prices.
+- **Polymarket**: All three pairwise rank correlations are negative and nominally significant (`vol` vs. `tau`: `ρ = -0.1875`, `p = 0.0007`; `vol` vs. `|p - 0.5|`: `ρ = -0.1732`, `p = 0.0019`; `tau` vs. `|p - 0.5|`: `ρ = -0.1367`, `p = 0.0144`). Higher-volume snapshots occur closer to resolution and closer to `0.50` (lower-volume snapshots carry more extreme prices), while longer-horizon snapshots also sit closer to `0.50` (shorter-horizon snapshots carry more extreme prices as resolution approaches).
 - **Kalshi**: Continuous rank correlations are weak (`max |ρ| = 0.081`, all `p >= 0.1317`), masking strong **categorical confounding** visible in the cross-tabulations below.
 
 ### Principal Cross-Tabulations (Category × Volume Tier and Category × Horizon)

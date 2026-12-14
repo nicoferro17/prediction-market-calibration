@@ -3111,7 +3111,7 @@
             "tech",
             "weather"
           ],
-          "pooling_rule": "canonical_category N <= 10",
+          "pooling_rule": "canonical_category N < 15",
           "power_status": "ok",
           "rmsce_uniform": 0.139713,
           "signed_bias": 0.037795,

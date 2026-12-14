@@ -436,3 +436,81 @@ class TestCLIEndToEndAndExperimentsLogHygiene:
             "politics",
             "non_politics",
         }
+
+
+class TestSpecularCheckAndCategoryPoolingRegressions:
+    """Regression tests for powered specular YES/NO bootstrap and N < 15 category pooling."""
+
+    @pytest.mark.parametrize(
+        ("y_longshot", "y_favorite", "expected_diag"),
+        [
+            # Calibrated tails: longshot ~ 0.10, favorite ~ 0.90 -> sum ~ 0
+            ([1] * 3 + [0] * 27, [1] * 27 + [0] * 3, "consistent_with_yes_no_symmetry"),
+            # YES-overpricing: both tails underperform p -> gap_sum < 0
+            ([0] * 30, [1] * 15 + [0] * 15, "asymmetric_yes_overpricing"),
+            # NO-overpricing: both tails outperform p -> gap_sum > 0
+            ([1] * 15 + [0] * 15, [1] * 30, "asymmetric_no_overpricing"),
+        ],
+    )
+    def test_specular_flb_check_bootstrap_diagnoses_all_regimes(
+        self,
+        y_longshot: list[int],
+        y_favorite: list[int],
+        expected_diag: str,
+    ) -> None:
+        n_tail = len(y_longshot)
+        p_vals = [0.10] * n_tail + [0.90] * n_tail
+        y_vals = y_longshot + y_favorite
+        df = pl.DataFrame(
+            {
+                "venue": ["polymarket"] * (2 * n_tail),
+                "market_id": [f"pm_{i:03d}" for i in range(2 * n_tail)],
+                "event_id": [f"evt_{i % n_tail:03d}" for i in range(2 * n_tail)],
+                "p_mkt": p_vals,
+                "outcome_y": y_vals,
+            }
+        )
+        zones: dict[str, dict[str, Any]] = {}
+        for zname, low, high, inc_high, _ in _MODULE.PROBABILITY_ZONES:
+            zdf = _MODULE._filter_probability_zone(df, low, high, include_high=inc_high)
+            zones[zname] = _MODULE.evaluate_stratum(
+                zdf, seed=42, n_resamples=200, include_glm=False
+            )
+
+        spec = _MODULE._compute_specular_flb_check(df, zones, seed=42, n_resamples=300)
+        assert spec["symmetry_diagnosis"] == expected_diag
+        assert spec["gap_sum_ci95"] is not None
+        assert spec["gap_diff_ci95"] is not None
+        assert spec["gap_sum_ci95"]["n_valid_resamples"] == 300
+        assert (
+            spec["gap_sum_ci95"]["ci_low"]
+            <= spec["gap_sum_ci95"]["estimate"]
+            <= spec["gap_sum_ci95"]["ci_high"]
+        )
+
+    def test_polymarket_category_with_n_between_11_and_14_pools_into_other_categories(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        rng = np.random.default_rng(77)
+        # 30 politics + 12 tech + 5 crypto -> tech (N=12 < 15) must pool with crypto (N=5)
+        categories = ["politics"] * 30 + ["tech"] * 12 + ["crypto"] * 5
+        records = [
+            _make_record(
+                venue="polymarket",
+                market_id=f"pm_{idx:03d}",
+                event_id=f"evt_{idx:03d}",
+                category=cat,
+                p_mkt=float(0.10 + 0.80 * (idx / len(categories))),
+                outcome_y=int(rng.binomial(1, 0.5)),
+                vol_usd_le_t=float(1500.0 + idx * 200.0),
+            )
+            for idx, cat in enumerate(categories)
+        ]
+        write_historical_parquet(records, tmp_path / "polymarket_v1.parquet")
+
+        rep = _MODULE.analyze_single_venue("polymarket", tmp_path, seed=42, n_resamples=100)
+        pooled = rep["by_category"]["other_categories"]
+        assert pooled["N"] == 17
+        assert pooled["pooled_categories"] == ["crypto", "tech"]
+        assert pooled["pooling_rule"] == "canonical_category N < 15"

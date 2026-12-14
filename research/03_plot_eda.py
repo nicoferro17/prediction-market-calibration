@@ -264,7 +264,7 @@ def plot_fig01_reliability_venue_comparison(
             markeredgecolor="white",
             markeredgewidth=0.7,
             linewidth=1.6,
-            label="10-bin quantile mean (95% CI)",
+            label="10-bin quantile mean (95% i.i.d. binom. CI)",
             zorder=3,
         )
         ax_rel.set_xlim(-0.02, 1.02)
@@ -903,7 +903,7 @@ def plot_fig04_tail_asymmetry_yes_no(
     out_dir: Path,
     *,
     seed: int = 42,
-    n_resamples: int = 1000,
+    n_resamples: int = 2000,
 ) -> Path:
     """Fig 4 (1x2): Signed gap across 4 probability zones by venue & macro-driver."""
     configure_style()
@@ -1121,14 +1121,20 @@ def generate_all_eda_figures(
     metrics_json: Path | str = DEFAULT_METRICS_JSON,
     out_dir: Path | str = DEFAULT_OUT_DIR,
     download_hf: bool = False,
-    seed: int = 42,
-    n_resamples: int = 1000,
+    seed: int | None = None,
+    n_resamples: int | None = None,
     downloader: Callable[..., str] | None = None,
 ) -> list[Path]:
     """Load sanitized venue frames + metrics JSON and generate all 4 EDA PNG figures."""
     metrics_path = Path(metrics_json)
     with metrics_path.open("r", encoding="utf-8") as fh:
         metrics: dict[str, Any] = json.load(fh)
+
+    params = metrics.get("parameters") or {}
+    resolved_seed = int(params.get("seed", 42)) if seed is None else seed
+    resolved_resamples = (
+        int(params.get("n_resamples", 2000)) if n_resamples is None else n_resamples
+    )
 
     frames: dict[Venue, pl.DataFrame] = {}
     for venue in VENUES:
@@ -1150,8 +1156,8 @@ def generate_all_eda_figures(
             frames,
             metrics,
             out_path,
-            seed=seed,
-            n_resamples=n_resamples,
+            seed=resolved_seed,
+            n_resamples=resolved_resamples,
         ),
     ]
 

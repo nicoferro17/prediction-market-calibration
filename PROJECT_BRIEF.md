@@ -8,7 +8,7 @@ Quantitative research framework for binary prediction markets (**Polymarket** an
 ## Tech Stack
 - **Runtime & Packaging**: Python >= 3.12 managed with `uv`.
 - **Core dependencies**: `polars`, `duckdb`, `httpx`, `scipy`, `statsmodels`, `scikit-learn`, `huggingface-hub`.
-- **Dev group** (`uv sync --dev`): `pytest`, `pytest-asyncio`, `pytest-cov`, `pyyaml`, `ruff`, `mypy`.
+- **Dev group** (`uv sync --dev`): `pytest`, `pytest-asyncio`, `pytest-cov`, `pyyaml`, `ruff`, `mypy`, `matplotlib`.
 - **Isolated `bayes` group**: `pymc`, `numpyro` (excluded from default sync).
 
 ## Repository Structure
@@ -20,6 +20,8 @@ src/pm_quant/
   execution/   # L2 orderbook reconstruction, slippage, Bayesian Kelly sizing
   backtest/    # Event-driven and walk-forward historical backtesting
   live/        # Monitoring, paper trading, and operational workflows
+research/      # Reproducible EDA pipeline scripts (01..04) & shared Pillar 1 utilities
+reports/       # Generated calibration reports, JSON EDA artifacts, and PNG figures
 tests/         # Unit, integration, and opt-in live API tests (-m live)
 data/          # Local datasets (gitignored; never committed)
 ```

@@ -59,7 +59,7 @@ The probabilistic evaluation engine (`src/pm_quant/evaluation/`) implements stri
 Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Install core + dev dependencies (ruff, mypy, pytest, pytest-cov)
+# Install core + dev dependencies (ruff, mypy, pytest, pytest-cov, matplotlib)
 uv sync --dev
 
 # Run lint, format check, strict mypy, and offline unit test suite

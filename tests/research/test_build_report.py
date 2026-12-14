@@ -753,3 +753,75 @@ def test_missing_json_artifact_raises_file_not_found(tmp_path: Path) -> None:
             out_path=out_path,
         )
     assert not out_path.exists()
+
+
+def test_report_prose_spearman_sign_and_collapsed_categories_regression(tmp_path: Path) -> None:
+    """Regression: tau vs |p-0.5| < 0 prose sign is accurate and collapsed list matches N < 15."""
+    audit = _synthetic_audit_payload()
+    metrics = _synthetic_metrics_payload()
+    # Explicitly supply pooled_categories = ["crypto"] (tech has N=16 >= 15, only G=8 insufficient)
+    metrics["venues"]["polymarket"]["by_category"]["other_categories"]["pooled_categories"] = [
+        "crypto"
+    ]
+    figures_dir = tmp_path / "figures"
+    _populate_figures(figures_dir)
+
+    md = _MODULE.build_eda_report_markdown(
+        audit,
+        metrics,
+        figures_dir=figures_dir,
+        out_path=tmp_path / "report.md",
+    )
+    assert "longer-horizon snapshots contain more extreme prices" not in md
+    assert "longer-horizon snapshots also sit closer to `0.50`" in md
+    assert "`1` sparse categories (`crypto`) collapsed into `other_categories`" in md
+
+
+def test_report_handles_none_shares_separated_glms_and_none_spearman(tmp_path: Path) -> None:
+    """Regression: None signed_bias_share, separated GLM dicts, and None Spearman never crash."""
+    audit = _synthetic_audit_payload()
+    metrics = _synthetic_metrics_payload()
+    figures_dir = tmp_path / "figures"
+    _populate_figures(figures_dir)
+
+    # Set Kalshi Spearman pairs to None (constant input edge case)
+    for pair in audit["venues"]["kalshi"]["confounding"]["spearman"].values():
+        pair["rho"] = None
+        pair["p_value"] = None
+
+    # Set Kalshi tail signed_bias_share to None (zero overall bias edge case)
+    ks_td = metrics["venues"]["kalshi"]["tail_driver_check"]
+    ks_td["primary_driver_summary"]["signed_bias_share"] = None
+    for macro in ks_td["by_macro_category"].values():
+        macro["signed_bias_share"] = None
+
+    # Set all Polymarket short/med tau GLMs to separated dicts (beta=None, alpha=None)
+    separated_glm = {
+        "alpha": None,
+        "alpha_se": None,
+        "alpha_ci95": None,
+        "p_alpha_eq_0": None,
+        "beta": None,
+        "beta_se": None,
+        "beta_ci95": None,
+        "wald_z_beta_eq_1": None,
+        "p_beta_eq_1": None,
+        "n_obs": 40,
+        "n_clusters": 35,
+        "converged": False,
+        "separation_detected": True,
+        "exploratory_in_sample": True,
+        "note": "Suppressed: complete or quasi-complete separation detected",
+    }
+    for bucket in ("<1d", "1-3d", "3-7d", "7-30d"):
+        metrics["venues"]["polymarket"]["by_tau_bucket"][bucket]["logit_flb"] = dict(separated_glm)
+
+    md = _MODULE.build_eda_report_markdown(
+        audit,
+        metrics,
+        figures_dir=figures_dir,
+        out_path=tmp_path / "report.md",
+    )
+    assert "## 5. Concrete Design Implications for Weeks 7–9 Modeling" in md
+    assert "`max |ρ| = —`, all `p >= —`" in md
+    assert "`β` ranging from `—` to `—`" in md

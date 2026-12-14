@@ -58,6 +58,7 @@ from pm_quant.ingest.schemas import Venue  # noqa: E402
 from research.eda_common import (  # noqa: E402
     DEFAULT_DATA_DIR,
     SMALL_CATEGORY_LABEL,
+    SMALL_CATEGORY_MIN_N,
     VENUES,
     VOLUME_TIER_ORDER,
     assess_power,
@@ -72,7 +73,6 @@ LOW_POWER_NOTE: Final[str] = "Low power: interpret with caution (N < 30 or G < 2
 GLM_MIN_CLUSTERS: Final[int] = 20
 GLM_CLIP_EPS: Final[float] = 1e-6
 GLM_MAX_ABS_COEF: Final[float] = 50.0
-POLYMARKET_SMALL_CAT_MAX_N: Final[int] = 10
 
 PROBABILITY_ZONES: Final[tuple[tuple[str, float, float, bool, str], ...]] = (
     ("longshot_yes", 0.01, 0.20, False, "[0.01, 0.20)"),
@@ -686,12 +686,12 @@ def _evaluate_by_category(
         out[cat] = evaluate_stratum(sub, seed=seed, n_resamples=n_resamples)
 
     if venue == "polymarket":
-        small_cats = sorted(cat for cat, cnt in counts.items() if cnt <= POLYMARKET_SMALL_CAT_MAX_N)
+        small_cats = sorted(cat for cat, cnt in counts.items() if cnt < SMALL_CATEGORY_MIN_N)
         if small_cats:
             pooled = df.filter(pl.col("canonical_category").is_in(small_cats))
             pooled_eval = evaluate_stratum(pooled, seed=seed, n_resamples=n_resamples)
             pooled_eval["pooled_categories"] = small_cats
-            pooled_eval["pooling_rule"] = f"canonical_category N <= {POLYMARKET_SMALL_CAT_MAX_N}"
+            pooled_eval["pooling_rule"] = f"canonical_category N < {SMALL_CATEGORY_MIN_N}"
             out[SMALL_CATEGORY_LABEL] = pooled_eval
 
     return out
