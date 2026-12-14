@@ -23,6 +23,8 @@ src/pm_quant/
   execution/   # L2 orderbook slippage, counterfactual taker fees, Bayesian Kelly sizing
   backtest/    # Walk-forward and event-driven historical backtesting
   live/        # Monitoring, paper trading, and operational workflows
+research/      # Reproducible EDA pipeline scripts (01..04) & shared Pillar 1 utilities
+reports/       # Generated calibration reports, JSON EDA artifacts, and PNG figures
 docs/          # Live API verification notes & 2026 fee schedules
 tests/         # Offline unit tests (default) & opt-in live API integration tests (-m live)
 ```
@@ -71,3 +73,4 @@ uv run pytest -m live -q
 
 - [2026 API Verification & Counterfactual Taker Fee Schedule](docs/api_and_fees_2026.md) — Live endpoint schema checks, Polymarket CLOB vs. Data API v2 comparison, and November 2026 taker fee formulas for Polymarket International and Kalshi.
 - [Week 4 Baseline Calibration & Reliability Report](reports/week4_baseline_reliability.md) — Separate Polymarket (`N=320`) and Kalshi (`N=350`) raw market-midpoint baseline metrics with event-level cluster-bootstrap 95% CIs and uniform/quantile reliability tables.
+- [Week 5 Empirical Calibration & FLB EDA Report](reports/01_calibration_eda.md) — Reproducible (`make eda`) single-venue integrity audit, Murphy calibration vs. sharpness decomposition, 4-dimension stratified FLB & tail YES/NO symmetry analysis, confounding audit, and Weeks 7–9 hierarchical modeling implications.
