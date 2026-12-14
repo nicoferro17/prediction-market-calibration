@@ -4,13 +4,13 @@ install:
 	uv sync --dev
 
 lint:
-	uv run ruff check src tests scripts
+	uv run ruff check src tests scripts research
 
 format:
-	uv run ruff format --check src tests scripts
+	uv run ruff format --check src tests scripts research
 
 typecheck:
-	uv run mypy src tests scripts
+	uv run mypy src tests scripts research
 
 test:
 	uv run pytest -q

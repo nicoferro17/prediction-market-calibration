@@ -26,6 +26,7 @@ dev = [
     "pyyaml",
     "ruff",
     "mypy",
+    "matplotlib>=3.11.2",
 ]
 bayes = [
     "pymc",
